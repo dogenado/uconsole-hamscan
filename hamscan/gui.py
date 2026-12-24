@@ -252,15 +252,15 @@ class HamScanGUI:
 
         hdr = tk.Frame(left, bg=PANEL)
         hdr.pack(fill="x", padx=12, pady=(10, 4))
-        tk.Label(hdr, text="BANDS", bg=PANEL, fg=TEXT, font=f_med, anchor="w").pack(side="left")
+        tk.Label(hdr, text="BANDS & SERVICES", bg=PANEL, fg=TEXT, font=f_med, anchor="w").pack(side="left")
         tk.Label(hdr, text="click to toggle", bg=PANEL, fg=DIM, font=f_small).pack(side="right")
 
         bands_frame = tk.Frame(left, bg=PANEL)
         bands_frame.pack(fill="x", padx=10, pady=(0, 2))
         self.band_buttons = {}
         for b in self.visible_bands:
-            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=36)
-            row.pack(fill="x", pady=2)
+            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=29)
+            row.pack(fill="x", pady=1)
             row.pack_propagate(False)
             btn = tk.Button(
                 row,
@@ -500,12 +500,18 @@ class HamScanGUI:
             rng = "1240–1300"
         else:
             rng = f"{start:.3f}–{stop:.3f}"
+        if band["id"] == "weather":
+            rng = "162.400–162.550"
+        elif band["id"] == "emergency":
+            rng = "5 ch"
         summary = {
             "70cm": "FM / SSB / dig",
             "33cm": "FM / digital (US)",
             "23cm": "FM / SSB / dig",
+            "weather": "NOAA WX (US)",
+            "emergency": "CB9/Air/Sea/GMRS",
         }.get(band["id"], band["summary"])
-        return f"{mark}  {band['name']:<5} {rng:>17}  {summary}"
+        return f"{mark}  {band['name']:<7} {rng:>15}  {summary}"
 
     # ---------------- UI callbacks ----------------
 

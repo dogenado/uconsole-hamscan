@@ -9,8 +9,14 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 ## What it does
 
 - Band picker **inside the app** (click each row to toggle it): 12m, 10m, 6m,
-  4m, 2m, 1.25m, 70cm, 33cm, 23cm. `Common` / `All` / `None` shortcuts are
-  provided; the selection is remembered next time.
+  4m, 2m, 1.25m, 70cm, 33cm, 23cm, plus:
+  - **Weather** — NOAA Weather Radio channels 162.400–162.550 MHz (NFM, US/Canada).
+  - **Emerg** — typical emergency/service channels: CB channel 9 (27.065 MHz AM),
+    civil aviation guard (121.500 MHz AM), marine VHF channel 16
+    (156.800 MHz FM), military aviation guard (243.000 MHz AM), and GMRS
+    channel 20 (462.675 MHz FM). Check your local band plan as allocations vary.
+  `Common` / `All` / `None` shortcuts are provided; the selection is remembered
+  next time.
 - Scans each 2 MHz chunk with librtlsdr, builds a spectrum, and picks out
   signals above the noise floor. It automatically rejects the uConsole's
   internal narrow spur comb (≈837 kHz spacing) and remembers it in

@@ -397,6 +397,12 @@ class ScannerEngine:
         plan = []
         for bid in ids:
             band = BAND_BY_ID[bid]
+            channels = band.get("channels")
+            if channels:
+                # discrete emergency/service channels: one tune per channel
+                for cf, _modes in channels:
+                    plan.append((band, float(cf), float(cf) - 15_000.0, float(cf) + 15_000.0))
+                continue
             for center in chunk_centers(band["start"], band["stop"], span=SCAN_SPAN, overlap=60_000):
                 lo = max(band["start"], center - USABLE_HALF)
                 hi = min(band["stop"], center + USABLE_HALF)

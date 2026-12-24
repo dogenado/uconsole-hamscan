@@ -106,6 +106,31 @@ BANDS = [
         ],
         "default": False,
     },
+    {
+        "id": "weather",
+        "name": "Weather",
+        "start": 162_400_000,
+        "stop": 162_550_000,
+        "summary": "NOAA WX (US)",
+        "segments": [(0, 10**12, ["fm"])],
+        "default": False,
+    },
+    {
+        "id": "emergency",
+        "name": "Emerg",
+        "start": 27_065_000,
+        "stop": 462_675_000,
+        "summary": "CB9/Air/Sea/GMRS",
+        "channels": [
+            (27_065_000, ["am"]),    # CB channel 9 emergency
+            (121_500_000, ["am"]),   # civil aviation guard / emergency
+            (156_800_000, ["fm"]),   # marine VHF channel 16 distress
+            (243_000_000, ["am"]),   # military aviation guard / emergency
+            (462_675_000, ["fm"]),   # GMRS channel 20 emergency/travel
+        ],
+        "segments": [],
+        "default": False,
+    },
     # Hidden band used only by the automated/live smoke test on broadcast FM
     {
         "id": "fm_broadcast",
@@ -124,6 +149,12 @@ BAND_BY_ID = {b["id"]: b for b in BANDS}
 
 def modes_for_freq(band, freq):
     """Return ordered list of rtl_fm modes to try for a candidate frequency."""
+    channels = band.get("channels")
+    if channels:
+        for cf, modes in channels:
+            if abs(freq - cf) <= 20_000:
+                return list(modes)
+        return ["fm"]
     for lo, hi, modes in band["segments"]:
         if lo <= freq < hi:
             return list(modes)
