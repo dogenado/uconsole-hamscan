@@ -140,3 +140,13 @@ in `~/.config/hamscan/spurs.json`.
   clear error if the dongle cannot be opened.
 - Receive-only, as is the RTL-SDR hardware. Check your local regulations for
   what you may receive.
+
+## License
+
+HamScan's own source code is released into the public domain under the
+[Unlicense](UNLICENSE). No third-party source code is bundled in this repository.
+
+It uses separately installed programs/libraries at runtime — SDR++ Brown
+(GPLv3), rtl-sdr / librtlsdr, NumPy and Tkinter — which remain under their own
+licenses; HamScan invokes SDR++ Brown and the rtl-sdr tools as separate
+processes rather than linking them into the app.
