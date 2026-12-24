@@ -325,12 +325,14 @@ class ScannerEngine:
         self.resume_evt.set()
         self.sdrpp_evt.clear()
         self._kill_current_proc()
-        self.audio.stop()
-        self._close_dev()
+        # Let the worker leave capture_spectrum before closing the USB device;
+        # closing librtlsdr from another thread mid-read aborts libusb.
         try:
-            self.thread.join(timeout=2.0)
+            self.thread.join(timeout=3.0)
         except Exception:
             pass
+        self.audio.stop()
+        self._close_dev()
 
     # ---------------- low level helpers ----------------
 
