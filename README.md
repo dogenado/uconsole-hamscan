@@ -32,6 +32,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   - `−1k` / `+1k` fine-tunes the received frequency (useful for SSB).
   - **Auto-resume when signal ends (~8 s)** is on by default; it resumes
     scanning once no voice has been detected for ~8 seconds.
+- **Live audio while scanning (unmute)** checkbox (on by default): while
+  scanning, each candidate that is checked plays its demodulated audio in
+  real time for ~1.2 s. If the voice test fails it moves on; if it passes it
+  keeps playing continuously in listening mode. This lets you hear what the
+  scanner is checking even when the automatic voice test is not convinced.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
   indoor signals, raise it if you get too many candidates.
 - **Also stop on digital signals** checkbox (off by default). When enabled,
@@ -41,9 +46,10 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 - `Esc` stops scanning/returns to idle. `Q` or **Quit** exits.
 - **Test Audio (beep)** plays a short tone through the same audio path used
   when a signal is found, so you can confirm the uConsole speaker works.
-- HamScan is intentionally **silent while scanning**. You should only hear
-  audio after the state badge changes to green **LISTENING** and the log shows
-  `Signal: ... voice detected`.
+- With **Live audio while scanning** on, you hear each candidate briefly while
+  it is being checked (`CHECKING`, amber badge). With it off, HamScan is silent
+  while scanning and only plays audio after the badge turns green **LISTENING**
+  with `Signal: ... voice detected`.
 
 ## How to know it is scanning / listening
 

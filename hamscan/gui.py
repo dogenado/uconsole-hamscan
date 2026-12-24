@@ -118,6 +118,7 @@ class HamScanGUI:
         self.engine.set_threshold(self.threshold_value)
         self.engine.set_auto_resume(self.auto_resume_value)
         self.engine.set_stop_on_digital(self.digital_value)
+        self.engine.set_live_audio(self.live_audio_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
         self._build_ui()
@@ -140,6 +141,7 @@ class HamScanGUI:
         self.threshold_value = DEFAULT_THRESHOLD_DB
         self.auto_resume_value = True
         self.digital_value = False
+        self.live_audio_value = True
         self.volume_percent = 80
         try:
             if self.state_path.exists():
@@ -151,6 +153,7 @@ class HamScanGUI:
                 self.threshold_value = float(data.get("threshold_db", self.threshold_value))
                 self.auto_resume_value = bool(data.get("auto_resume", self.auto_resume_value))
                 self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
+                self.live_audio_value = bool(data.get("live_audio", self.live_audio_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
             pass
@@ -165,6 +168,7 @@ class HamScanGUI:
                 "threshold_db": self.threshold_value,
                 "auto_resume": self.auto_resume_value,
                 "stop_on_digital": self.digital_value,
+                "live_audio": self.live_audio_value,
                 "volume": self.volume_percent,
             }
             self.state_path.write_text(json.dumps(data, indent=2))
@@ -329,6 +333,7 @@ class HamScanGUI:
         opts.pack(fill="x", padx=12, pady=(2, 0))
         self.auto_var = tk.BooleanVar(value=self.auto_resume_value)
         self.digital_var = tk.BooleanVar(value=self.digital_value)
+        self.live_var = tk.BooleanVar(value=self.live_audio_value)
         cb_style = dict(
             bg=PANEL,
             fg=TEXT,
@@ -340,6 +345,13 @@ class HamScanGUI:
             font=f_small,
             anchor="w",
         )
+        tk.Checkbutton(
+            opts,
+            text="Live audio while scanning (unmute)",
+            variable=self.live_var,
+            command=self._on_live_audio,
+            **cb_style,
+        ).pack(fill="x")
         tk.Checkbutton(
             opts,
             text="Auto-resume when signal ends (~8 s)",
@@ -530,6 +542,11 @@ class HamScanGUI:
         self.threshold_value = float(val)
         self.thresh_label.configure(text=f"{self.threshold_value:.1f} dB")
         self.engine.set_threshold(self.threshold_value)
+        self._save_state()
+
+    def _on_live_audio(self):
+        self.live_audio_value = bool(self.live_var.get())
+        self.engine.set_live_audio(self.live_audio_value)
         self._save_state()
 
     def _on_auto_resume(self):

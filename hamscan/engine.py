@@ -26,7 +26,7 @@ DEFAULT_GAIN_DB = 19.7
 DEFAULT_THRESHOLD_DB = 8.0
 VERIFY_SECONDS = 1.2
 AUTO_RESUME_SECONDS = 8.0
-REJECT_SECONDS = 180.0
+REJECT_SECONDS = 900.0
 RESUME_REJECT_SECONDS = 120.0
 
 
@@ -118,6 +118,7 @@ class ScannerEngine:
         self.auto_resume = True
         self.auto_resume_secs = AUTO_RESUME_SECONDS
         self.stop_on_digital = False
+        self.live_audio = True
         self.volume = 0.8
 
         self._lock = threading.RLock()
@@ -247,7 +248,8 @@ class ScannerEngine:
             n_chunks = len(self._build_plan())
         self._log(
             f"Starting scan: bands=[{bands}] threshold={self.threshold_db:.1f} dB "
-            f"gain={self.gain_db:.1f} dB chunks/pass={n_chunks}"
+            f"gain={self.gain_db:.1f} dB chunks/pass={n_chunks} "
+            f"live_audio={'ON' if self.live_audio else 'OFF'}"
         )
 
     def stop_scan(self):
@@ -256,6 +258,7 @@ class ScannerEngine:
         self.sdrpp_evt.clear()
         self._kill_current_proc()
         self.audio.stop()
+        self._reject.clear()
         self._emit(state="idle", message="Stopped. Press Start Scan to scan again.", level=0.0)
 
     def resume_scan(self):
@@ -292,6 +295,11 @@ class ScannerEngine:
     def set_stop_on_digital(self, enabled):
         with self._lock:
             self.stop_on_digital = bool(enabled)
+
+    def set_live_audio(self, enabled):
+        with self._lock:
+            self.live_audio = bool(enabled)
+        self._log(f"Live audio while scanning: {'ON' if enabled else 'OFF'}")
 
     def set_volume(self, value):
         with self._lock:
@@ -381,7 +389,7 @@ class ScannerEngine:
             return False
         anchor, S, tol, _members = self.comb_params
         d = ((freq - anchor + S / 2.0) % S) - S / 2.0
-        return abs(d) <= max(tol, 2500.0)
+        return abs(d) <= max(tol, 5000.0)
 
     def _build_plan(self):
         with self._lock:
@@ -446,7 +454,15 @@ class ScannerEngine:
             self._current_proc = proc
         return proc
 
-    def _read_audio(self, proc, seconds, timeout=None):
+    def _play_audio_bytes(self, raw):
+        if not raw:
+            return
+        x = s16_to_float(raw)
+        if self.volume != 1.0:
+            x = x * self.volume
+        self.audio.write(float_to_s16_bytes(x))
+
+    def _read_audio(self, proc, seconds, timeout=None, play=False):
         target = int(AUDIO_SR * 2 * seconds)
         if timeout is None:
             timeout = seconds + 3.0
@@ -472,6 +488,8 @@ class ScannerEngine:
             if not chunk:
                 break
             buf += chunk
+            if play:
+                self._play_audio_bytes(chunk)
         return bytes(buf)
 
     # ---------------- main worker ----------------
@@ -663,6 +681,8 @@ class ScannerEngine:
         self._pass_checks += 1
         self._close_dev()
         last_label = "no audio"
+        if self.live_audio:
+            self.audio.start()
         for mode in modes:
             if not self.scanning.is_set() or not self.running:
                 return "stopped"
@@ -675,12 +695,13 @@ class ScannerEngine:
                 snr=snr,
                 label=None,
                 voice_age=None,
-                message=f"Checking {fmt_freq(freq)} MHz ({mode.upper()}) - {snr:.1f} dB",
+                message=f"Checking {fmt_freq(freq)} MHz ({mode.upper()}) - {snr:.1f} dB"
+                + ("  ·  live audio" if self.live_audio else ""),
             )
             proc = self._start_rtl_fm(tune_hz, mode)
             if proc is None:
                 continue
-            audio = self._read_audio(proc, VERIFY_SECONDS)
+            audio = self._read_audio(proc, VERIFY_SECONDS, play=self.live_audio)
             if not self.running or not self.scanning.is_set():
                 self._stop_proc(proc)
                 return "stopped"
@@ -693,6 +714,8 @@ class ScannerEngine:
             if label == "voice" or (label == "digital" and self.stop_on_digital):
                 return self._listen_loop(proc, band, freq, snr, mode, tune_hz, label, metrics)
             self._stop_proc(proc)
+        if self.live_audio:
+            self.audio.stop()
         self._reject_freq(freq, REJECT_SECONDS)
         self._log(
             f"Checked {fmt_freq(freq)} MHz [{'/'.join(m.upper() for m in modes)}] "
