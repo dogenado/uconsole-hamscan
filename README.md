@@ -59,6 +59,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   scanner is checking even when the automatic voice test is not convinced.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
   indoor signals, raise it if you get too many candidates.
+- **Frequency correction** (`+` / `−` ppm, saved in `state.json`): RTL-SDR
+  crystal error shifts every tuned frequency, which matters most at 70 cm /
+  23 cm. If a known signal (repeater, NOAA weather channel, broadcast station)
+  is received consistently off-frequency, use `+`/`−` to add the correction;
+  it is applied to both the spectrum capture and `rtl_fm` verification.
 - **Also stop on digital signals** checkbox (off by default). When enabled,
   flat-spectrum constant-envelope modem audio (DMR/Fusion-like) is treated as
   activity and stops the scan; for those you can press `S` to use SDR++ Brown's
@@ -127,6 +132,15 @@ in `~/.config/hamscan/spurs.json`.
 
 ## Notes / limitations
 
+- **Scanning accuracy:** candidates are detected against a local (not global)
+  noise floor, so the R820T2 passband tilt does not hide weak signals at one
+  edge of a 2 MHz chunk or raise the noise floor at the other. The DC spike at
+  the tune centre is suppressed, and very narrow spurs/carriers (the uConsole
+  internal comb, single-bin spikes) are rejected before the 1.2 s audio
+  verification. Candidate frequency is the centroid of the signal's occupied
+  bandwidth rather than one fixed channel, which keeps NBFM/SSB hits centred.
+  Chunks are evenly spaced and overlap slightly so no part of a band is missed.
+  A higher threshold reduces noise-driven checks; lower it for weak signals.
 - The first board's R820T2 tuner only covers roughly 24–1766 MHz, so HF bands
   below 12m are not scanned. 12m and 10m are the HF bands included.
 - Voice detection is aimed at analog voice (FM/AM/SSB). Morse/CW is not

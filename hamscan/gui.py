@@ -119,6 +119,7 @@ class HamScanGUI:
         self.engine.set_auto_resume(self.auto_resume_value)
         self.engine.set_stop_on_digital(self.digital_value)
         self.engine.set_live_audio(self.live_audio_value)
+        self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
         self._build_ui()
@@ -142,6 +143,7 @@ class HamScanGUI:
         self.auto_resume_value = True
         self.digital_value = False
         self.live_audio_value = True
+        self.ppm_value = 0
         self.volume_percent = 80
         try:
             if self.state_path.exists():
@@ -154,10 +156,12 @@ class HamScanGUI:
                 self.auto_resume_value = bool(data.get("auto_resume", self.auto_resume_value))
                 self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
                 self.live_audio_value = bool(data.get("live_audio", self.live_audio_value))
+                self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
             pass
         self.threshold_value = max(5.0, min(20.0, self.threshold_value))
+        self.ppm_value = max(-100, min(100, self.ppm_value))
         self.volume_percent = max(0, min(100, self.volume_percent))
 
     def _save_state(self):
@@ -169,6 +173,7 @@ class HamScanGUI:
                 "auto_resume": self.auto_resume_value,
                 "stop_on_digital": self.digital_value,
                 "live_audio": self.live_audio_value,
+                "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
             self.state_path.write_text(json.dumps(data, indent=2))
@@ -367,6 +372,30 @@ class HamScanGUI:
             **cb_style,
         ).pack(fill="x")
 
+        prow = tk.Frame(opts, bg=PANEL)
+        prow.pack(fill="x", pady=(4, 0))
+        tk.Label(prow, text="Frequency correction", bg=PANEL, fg=TEXT, font=f_small).pack(side="left")
+        for sym, delta in (("+", 1), ("\u2212", -1)):
+            tk.Button(
+                prow,
+                text=sym,
+                command=lambda d=delta: self._on_ppm(d),
+                bg=PANEL2,
+                fg=TEXT,
+                activebackground=PANEL3,
+                activeforeground=TEXT,
+                font=f_smallb,
+                relief="flat",
+                bd=0,
+                padx=7,
+                pady=1,
+                cursor="hand2",
+            ).pack(side="right", padx=(3, 0))
+        self.ppm_label = tk.Label(
+            prow, text=f"{self.ppm_value:+d} ppm", bg=PANEL, fg=ACCENT, font=f_smallb, width=8
+        )
+        self.ppm_label.pack(side="right")
+
         tk.Button(
             left,
             text="Test Audio (beep)",
@@ -563,6 +592,12 @@ class HamScanGUI:
     def _on_digital(self):
         self.digital_value = bool(self.digital_var.get())
         self.engine.set_stop_on_digital(self.digital_value)
+        self._save_state()
+
+    def _on_ppm(self, delta):
+        self.ppm_value = max(-100, min(100, self.ppm_value + delta))
+        self.ppm_label.configure(text=f"{self.ppm_value:+d} ppm")
+        self.engine.set_ppm(self.ppm_value)
         self._save_state()
 
     def _on_volume(self, val):

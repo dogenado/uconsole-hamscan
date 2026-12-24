@@ -20,8 +20,8 @@ from sdrpp_launch import launch_sdrpp, sdrpp_running
 
 AUDIO_SR = 48000
 FRAME_BYTES = 1920  # 20 ms of mono s16le
-SCAN_SPAN = 2_000_000
-USABLE_HALF = 1_000_000
+SCAN_SPAN = 2_100_000
+USABLE_HALF = 1_050_000
 DEFAULT_GAIN_DB = 19.7
 DEFAULT_THRESHOLD_DB = 8.0
 VERIFY_SECONDS = 1.2
@@ -248,7 +248,7 @@ class ScannerEngine:
             n_chunks = len(self._build_plan())
         self._log(
             f"Starting scan: bands=[{bands}] threshold={self.threshold_db:.1f} dB "
-            f"gain={self.gain_db:.1f} dB chunks/pass={n_chunks} "
+            f"gain={self.gain_db:.1f} dB ppm={self.ppm} chunks/pass={n_chunks} "
             f"live_audio={'ON' if self.live_audio else 'OFF'}"
         )
 
@@ -300,6 +300,16 @@ class ScannerEngine:
         with self._lock:
             self.live_audio = bool(enabled)
         self._log(f"Live audio while scanning: {'ON' if enabled else 'OFF'}")
+
+    def set_ppm(self, value):
+        value = int(max(-100, min(100, round(float(value)))))
+        with self._lock:
+            changed = value != self.ppm
+            self.ppm = value
+        if changed:
+            if not self.scanning.is_set():
+                self._close_dev()
+            self._log(f"Frequency correction set to {value:+d} ppm")
 
     def set_volume(self, value):
         with self._lock:

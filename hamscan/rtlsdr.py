@@ -171,23 +171,19 @@ class RtlSdr:
 
 
 def chunk_centers(start, stop, span=2_000_000, overlap=60_000):
-    """Return tune centers so that [center-span/2, center+span/2] covers band."""
+    """Return evenly spaced tune centers covering [start, stop] with overlap."""
     width = stop - start
     if width <= span:
         return [(start + stop) / 2.0]
-    step = span - overlap
-    centers = []
-    c = start + span / 2.0
-    while c + span / 2.0 < stop:
-        centers.append(c)
-        c += step
+    max_step = max(1.0, span - overlap)
+    n_steps = int(np.ceil((width - span) / max_step))
+    n_steps = max(1, n_steps)
+    first = start + span / 2.0
     last = stop - span / 2.0
-    if not centers or abs(last - centers[-1]) > 1000:
-        centers.append(last)
-    return centers
+    return [float(x) for x in np.linspace(first, last, n_steps + 1)]
 
 
-def capture_spectrum(dev, center, dwell=0.18, fft_size=FFT_SIZE, trim=200_000):
+def capture_spectrum(dev, center, dwell=0.18, fft_size=FFT_SIZE, trim=50_000):
     """Tune to center, capture dwell seconds, return (freqs_hz, psd_linear, meta).
 
     freqs is absolute RF frequency; psd is averaged |FFT|^2 per bin (linear).
@@ -212,6 +208,12 @@ def capture_spectrum(dev, center, dwell=0.18, fft_size=FFT_SIZE, trim=200_000):
         p = (spec.real * spec.real + spec.imag * spec.imag).astype(np.float64)
         acc += p
     acc /= max(1, n_seg) * win_norm
+    # The R820T2 produces a narrow DC-offset spike at the tuned center.
+    # Replace the middle few bins with a local median so it never becomes a
+    # candidate or drags the noise-floor estimate.
+    kc = fft_size // 2
+    near = np.concatenate([acc[kc - 20 : kc - 4], acc[kc + 5 : kc + 21]])
+    acc[kc - 3 : kc + 4] = float(np.median(near)) if near.size else float(np.median(acc))
     # Full fftshifted spectrum: bins from -rate/2 to +rate/2
     offsets = np.fft.fftshift(np.fft.fftfreq(fft_size, d=1.0 / rate))
     freqs = center + offsets
@@ -219,40 +221,90 @@ def capture_spectrum(dev, center, dwell=0.18, fft_size=FFT_SIZE, trim=200_000):
     return freqs[mask], acc[mask], {"center": center, "rate": rate, "df": rate / fft_size, "dwell": dwell}
 
 
+def _local_floor(psd, block=96):
+    """Smooth local noise-floor estimate (median in ~28 kHz blocks, interpolated)."""
+    n = len(psd)
+    if n < block * 2:
+        return np.full(n, max(float(np.percentile(psd, 40)), 1e-30))
+    nb = n // block
+    blocks = psd[: nb * block].reshape(nb, block)
+    med = np.median(blocks, axis=1)
+    centers = (np.arange(nb) + 0.5) * block
+    floor = np.interp(np.arange(n), centers, med)
+    return np.maximum(floor, 1e-30)
+
+
 def _channel_snr(f, p, floor, fc, width):
     m = np.abs(f - fc) <= width / 2.0
     if not m.any():
         return -99.0
-    return float(10.0 * np.log10(max(float(p[m].mean()), 1e-30) / floor))
+    fl = float(floor[m].mean()) if np.ndim(floor) else float(floor)
+    return float(10.0 * np.log10(max(float(p[m].mean()), 1e-30) / max(fl, 1e-30)))
+
+
+def _refine_center(f, p, floor, i, k, df):
+    """Estimate the signal's centre from its occupied bandwidth, not one channel.
+
+    A fixed 3 kHz/12.5 kHz window can sit on either shoulder of a wider signal
+    and bias the reported frequency by several kHz.  Take the contiguous
+    above-threshold region around the strongest bin and compute its
+    power-weighted centroid instead.
+    """
+    n = len(p)
+    mid = int(round(i + k / 2.0))
+    half = max(k, int(round(20_000.0 / df)))
+    a = max(0, mid - half)
+    b = min(n, mid + half)
+    if b - a < 3:
+        return float(f[i] + (k - 1) * df / 2.0)
+    excess = np.maximum(p[a:b] - floor[a:b], 0.0)
+    if excess.max() <= 0:
+        return float(f[i] + (k - 1) * df / 2.0)
+    jmax = int(np.argmax(excess))
+    thresh = 0.30 * excess[jmax]
+    l = jmax
+    while l > 0 and excess[l - 1] >= thresh:
+        l -= 1
+    r = jmax
+    while r < len(excess) - 1 and excess[r + 1] >= thresh:
+        r += 1
+    segp = excess[l : r + 1]
+    segf = f[a + l : a + r + 1]
+    tot = float(segp.sum())
+    if tot <= 0:
+        return float(f[i] + (k - 1) * df / 2.0)
+    return float(np.sum(segf * segp) / tot)
 
 
 def find_candidates(freqs, psd, lo, hi, threshold_db=7.0, max_candidates=4):
     """Channelize PSD and return candidate peaks [(freq, snr_db, width), ...].
 
-    Detection uses 3 kHz (SSB/CW-ish) and 12.5 kHz (NBFM) channels.  Very
-    narrow spikes (the uConsole/RTL-SDR spur comb, DC spike, constant tones)
-    are rejected by comparing energy in an 800 Hz channel with the wider ones.
+    Channelization runs on the *whole* captured chunk, then results are limited
+    to [lo, hi].  That avoids boundary-truncation artifacts at band/channel
+    edges.  A local (CFAR-like) noise floor handles R820T2 passband tilt.
+    Very narrow spikes (spur comb, DC spike, constant tones) are rejected by
+    comparing energy in an 800 Hz channel with the wider ones.
     """
     if len(psd) == 0:
         return [], 0.0
     df = float(freqs[1] - freqs[0]) if len(freqs) > 1 else 1.0
-    idx = np.where((freqs >= lo) & (freqs <= hi))[0]
-    if len(idx) == 0:
-        return [], 0.0
-    f = freqs[idx]
-    p = psd[idx]
-    floor = float(np.percentile(p, 40))
-    if floor <= 0:
-        floor = float(np.median(p)) + 1e-30
+    f = freqs
+    p = psd
+    floor_spec = _local_floor(p)
+    floor_scalar = float(np.median(floor_spec))
     raw = []
     for width in (12_500, 3_000):
         k = max(1, int(round(width / df)))
         if k >= len(p):
             continue
         cs = np.concatenate([[0.0], np.cumsum(p)])
-        ch = (cs[k:] - cs[:-k]) / k
-        snr_db = 10.0 * np.log10(np.maximum(ch, 1e-30) / floor)
-        above = np.where(snr_db >= max(4.0, threshold_db - 2.0))[0]
+        ch = (cs[k:] - cs[:-k]) / k  # mean power in each channel
+        fcs = np.concatenate([[0.0], np.cumsum(floor_spec)])
+        fl_ch = (fcs[k:] - fcs[:-k]) / k
+        centers = f[: len(ch)] + (k - 1) * df / 2.0
+        snr_db = 10.0 * np.log10(np.maximum(ch, 1e-30) / np.maximum(fl_ch, 1e-30))
+        in_band = (centers >= lo) & (centers <= hi)
+        above = np.where((snr_db >= max(4.0, threshold_db - 2.0)) & in_band)[0]
         if len(above) == 0:
             continue
         order = above[np.argsort(snr_db[above])[::-1]]
@@ -262,27 +314,26 @@ def find_candidates(freqs, psd, lo, hi, threshold_db=7.0, max_candidates=4):
             if any(abs(i - j) < min_sep_bins for j in picked):
                 continue
             picked.append(i)
-            # i is the first bin of the channel: centroid over [i, i+k)
-            a = i
-            b = min(len(p), i + k)
-            segp = p[a:b]
-            segf = f[a:b]
-            fc = float(np.sum(segf * segp) / np.sum(segp)) if segp.sum() > 0 else float(f[i] + (k - 1) * df / 2.0)
+            fc = _refine_center(f, p, floor_spec, i, k, df)
             raw.append((fc, float(snr_db[i]), width))
             if len(picked) >= 16:
                 break
     candidates = []
     for fc, _snr, width in raw:
-        snr_wide = _channel_snr(f, p, floor, fc, 12_500)
-        snr_mid = _channel_snr(f, p, floor, fc, 3_000)
-        snr_narrow = _channel_snr(f, p, floor, fc, 800)
+        if not (lo <= fc <= hi):
+            continue
+        snr_wide = _channel_snr(f, p, floor_spec, fc, 12_500)
+        snr_mid = _channel_snr(f, p, floor_spec, fc, 3_000)
+        snr_narrow = _channel_snr(f, p, floor_spec, fc, 800)
         best = max(snr_wide, snr_mid)
         if best < threshold_db:
             continue
-        # pure/narrow spurs: energy concentrated well below 3 kHz
-        if (snr_narrow - snr_mid > 4.0) and (snr_narrow - snr_wide > 8.0):
+        # pure/narrow spurs: energy concentrated well below the 3 kHz
+        # voice channel (spur comb, residual DC spike, constant carriers)
+        if snr_narrow - snr_mid > 4.0:
             continue
-        # match score: prefer the channel width that captures the signal
+        if (snr_narrow - snr_mid > 2.5) and (snr_narrow - snr_wide > 8.0):
+            continue
         eff_snr = snr_wide if snr_wide >= snr_mid else snr_mid
         eff_width = 12_500 if snr_wide >= snr_mid else 3_000
         candidates.append((fc, eff_snr, eff_width))
@@ -294,5 +345,5 @@ def find_candidates(freqs, psd, lo, hi, threshold_db=7.0, max_candidates=4):
         merged.append((fc, snr, width))
         if len(merged) >= max_candidates:
             break
-    noise_db = 10.0 * np.log10(max(floor, 1e-30))
+    noise_db = 10.0 * np.log10(max(floor_scalar, 1e-30))
     return merged, noise_db

@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.join(HERE, "hamscan"))
 
 from dsp import audio_metrics, classify_audio  # noqa: E402
 from engine import detect_comb  # noqa: E402
+from rtlsdr import DEFAULT_RATE, FFT_SIZE, chunk_centers, find_candidates  # noqa: E402
 
 SR = 48000
 
@@ -68,6 +69,57 @@ def main():
     for f in extras:
         d = ((f - anchor + S / 2.0) % S) - S / 2.0
         assert abs(d) > tol, f"non-comb frequency {f} falsely marked as spur"
+
+    # ---- spectrum candidate detection ----
+    n = FFT_SIZE
+    offsets = np.fft.fftshift(np.fft.fftfreq(n, d=1.0 / DEFAULT_RATE))
+    freqs = 100e6 + offsets
+    crng = np.random.default_rng(123)
+
+    def averaged_noise(rng):
+        # ~46 averaged FFT segments, like a 0.16 s capture at 2.4 MS/s
+        return rng.gamma(46.0, 1.0 / 46.0, n)
+
+    # tilted R820T2 passband with no signals -> no false candidates
+    false_pos = 0
+    for _ in range(30):
+        p = averaged_noise(crng) * 10 ** (np.linspace(6, 0, n) / 10)
+        cands, _noise = find_candidates(freqs, p, 99.2e6, 100.8e6, threshold_db=7.0)
+        false_pos += len(cands)
+    assert false_pos == 0, f"{false_pos} false candidates from noise"
+
+    # NBFM/wide voice-like signal: detected and frequency accurate to <1 kHz
+    target = 99.65e6
+    errors = []
+    for _ in range(10):
+        p = averaged_noise(crng)
+        p[np.abs(freqs - target) < 5500] *= 10 ** (1.0)  # 10 dB SNR
+        cands, _noise = find_candidates(freqs, p, 99.2e6, 100.8e6, threshold_db=7.0)
+        hit = [c for c in cands if abs(c[0] - target) < 1000]
+        assert hit, f"wide signal not detected at {target/1e6} MHz: {cands}"
+        errors.append(abs(hit[0][0] - target))
+    assert max(errors) < 1000, f"frequency error too large: {max(errors):.0f} Hz"
+
+    # SSB-like 3 kHz signal: detected (wide 12.5 kHz channel must not hide it)
+    for _ in range(5):
+        p = averaged_noise(crng)
+        p[np.abs(freqs - target) < 1500] *= 8.0
+        cands, _noise = find_candidates(freqs, p, 99.2e6, 100.8e6, threshold_db=7.0)
+        assert any(abs(c[0] - target) < 1000 for c in cands), f"SSB signal missed: {cands}"
+
+    # single narrow spur must not be reported as a voice-bandwidth candidate
+    p = averaged_noise(crng)
+    p[np.abs(freqs - target) < 300] *= 30.0
+    cands, _noise = find_candidates(freqs, p, 99.2e6, 100.8e6, threshold_db=7.0)
+    assert not any(abs(c[0] - target) < 5000 for c in cands), f"narrow spur accepted: {cands}"
+
+    # chunk_centers must cover the whole band with usable half-width overlap
+    for lo, hi in [(50e6, 54e6), (420e6, 450e6), (1240e6, 1300e6)]:
+        centers = chunk_centers(lo, hi, span=2_100_000, overlap=60_000)
+        assert centers[0] - 1_050_000 <= lo + 1 and centers[-1] + 1_050_000 >= hi - 1
+        for a, b in zip(centers, centers[1:]):
+            assert b - a <= 2_100_000 - 60_000 + 1, f"gap between {a} and {b}"
+        assert all((b - a) > 0 for a, b in zip(centers, centers[1:]))
 
     print("test_dsp: OK")
 
