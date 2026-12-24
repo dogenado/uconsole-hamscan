@@ -733,7 +733,10 @@ class HamScanGUI:
         if spurs:
             parts.append(f"internal spurs ignored: {spurs}")
         self.spur_label.configure(text="  ·  ".join(parts))
-        self._update_action_bar(state)
+        # Rebuilding the action bar on every status refresh makes its buttons
+        # flash; only rebuild it when the state actually changes.
+        if state != prev_state:
+            self._update_action_bar(state)
         self._draw_spectrum()
         self.prev_state = state
 
