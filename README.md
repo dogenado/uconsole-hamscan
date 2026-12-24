@@ -6,6 +6,20 @@ It scans selected ham bands, checks active signals for actual voice traffic,
 and stops and plays the audio when it finds a conversation. It can also hand
 the signal over to SDR++ Brown, pre-tuned, with one key press.
 
+## Screenshots
+
+**Idle / band and service picker** — toggle each ham band plus Weather and Emerg services:
+
+![HamScan idle screen](docs/screenshots/idle.png)
+
+**Scanning and checking a candidate** — spectrum display, live audio verification and persistent log:
+
+![HamScan scanning and checking a candidate](docs/screenshots/scanning.png)
+
+**Listening on a voice signal** — audio monitor, auto-resume countdown, SDR++ hand-off and fine tune:
+
+![HamScan listening view](docs/screenshots/listening.png)
+
 ## What it does
 
 - Band picker **inside the app** (click each row to toggle it): 12m, 10m, 6m,
