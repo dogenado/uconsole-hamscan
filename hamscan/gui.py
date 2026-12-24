@@ -549,14 +549,14 @@ class HamScanGUI:
         self._save_state()
 
     def _on_test_audio(self):
-        self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio: playing beep through default sink..."))
+        self.engine._log("Test audio: playing beep through default sink...")
         threading.Thread(target=self._play_test_tone, daemon=True).start()
 
     def _play_test_tone(self):
         try:
-            sink = AudioSink(log=lambda m: self.q.put(("log", time.strftime("%H:%M:%S ") + str(m))))
+            sink = AudioSink(log=self.engine._log)
             if not sink.start():
-                self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio FAILED: could not open audio sink."))
+                self.engine._log("Test audio FAILED: could not open audio sink.")
                 return
             sr = 48000
             n = int(0.75 * sr)
@@ -567,9 +567,9 @@ class HamScanGUI:
                 sink.write(x[i : i + 960].tobytes())
                 time.sleep(0.02)
             sink.stop()
-            self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio finished. If you heard no beep, check speaker volume/sink."))
+            self.engine._log("Test audio finished. If you heard no beep, check speaker volume/sink.")
         except Exception as exc:
-            self.q.put(("log", time.strftime("%H:%M:%S ") + f"Test audio error: {exc}"))
+            self.engine._log(f"Test audio error: {exc}")
 
     def _on_start(self):
         if not self.band_enabled:
