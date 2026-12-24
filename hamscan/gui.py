@@ -2,12 +2,16 @@
 
 import json
 import queue
+import threading
 import time
 import tkinter as tk
 from collections import deque
 from pathlib import Path
 from tkinter import font as tkfont
 
+import numpy as np
+
+from audio_sink import AudioSink
 from bands import BANDS
 from engine import DEFAULT_THRESHOLD_DB, ScannerEngine, fmt_freq
 
@@ -351,13 +355,31 @@ class HamScanGUI:
             **cb_style,
         ).pack(fill="x")
 
+        tk.Button(
+            left,
+            text="Test Audio (beep)",
+            command=self._on_test_audio,
+            bg=PANEL2,
+            fg=TEXT,
+            activebackground=PANEL3,
+            activeforeground=TEXT,
+            font=f_smallb,
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=5,
+            cursor="hand2",
+        ).pack(anchor="w", padx=12, pady=(8, 0))
+
         tk.Label(
             left,
-            text="RTL-SDR R820T2 · 2.4 MS/s · gain 19.7 dB",
+            text="RTL-SDR R820T2 · 2.4 MS/s · gain 19.7 dB\nLog: ~/.config/hamscan/hamscan.log",
             bg=PANEL,
             fg=DIM,
             font=f_small,
-        ).pack(side="bottom", anchor="w", padx=12, pady=(0, 8))
+            justify="left",
+            anchor="w",
+        ).pack(side="bottom", anchor="w", padx=12, pady=(0, 6))
 
         # right panel
         right = tk.Frame(content, bg=BG)
@@ -526,6 +548,29 @@ class HamScanGUI:
         self.engine.set_volume(self.volume_percent / 100.0)
         self._save_state()
 
+    def _on_test_audio(self):
+        self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio: playing beep through default sink..."))
+        threading.Thread(target=self._play_test_tone, daemon=True).start()
+
+    def _play_test_tone(self):
+        try:
+            sink = AudioSink(log=lambda m: self.q.put(("log", time.strftime("%H:%M:%S ") + str(m))))
+            if not sink.start():
+                self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio FAILED: could not open audio sink."))
+                return
+            sr = 48000
+            n = int(0.75 * sr)
+            t = np.arange(n) / sr
+            env = np.minimum(1.0, np.minimum(t / 0.02, (0.75 - t) / 0.06))
+            x = (0.3 * np.sin(2 * np.pi * 880.0 * t) * np.clip(env, 0, 1) * 32767).astype("<i2")
+            for i in range(0, n, 960):
+                sink.write(x[i : i + 960].tobytes())
+                time.sleep(0.02)
+            sink.stop()
+            self.q.put(("log", time.strftime("%H:%M:%S ") + "Test audio finished. If you heard no beep, check speaker volume/sink."))
+        except Exception as exc:
+            self.q.put(("log", time.strftime("%H:%M:%S ") + f"Test audio error: {exc}"))
+
     def _on_start(self):
         if not self.band_enabled:
             self._append_log("Select at least one band first.", "warn")
@@ -659,7 +704,12 @@ class HamScanGUI:
             self.age_label.configure(text="")
 
         spurs = st.get("spur_count") or 0
-        self.spur_label.configure(text=f"internal spurs ignored: {spurs}" if spurs else "")
+        parts = []
+        if st.get("pass_num"):
+            parts.append(f"pass {st['pass_num']}")
+        if spurs:
+            parts.append(f"internal spurs ignored: {spurs}")
+        self.spur_label.configure(text="  ·  ".join(parts))
         self._update_action_bar(state)
         self._draw_spectrum()
         self.prev_state = state

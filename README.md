@@ -39,6 +39,31 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   activity and stops the scan; for those you can press `S` to use SDR++ Brown's
   DSD mode.
 - `Esc` stops scanning/returns to idle. `Q` or **Quit** exits.
+- **Test Audio (beep)** plays a short tone through the same audio path used
+  when a signal is found, so you can confirm the uConsole speaker works.
+- HamScan is intentionally **silent while scanning**. You should only hear
+  audio after the state badge changes to green **LISTENING** and the log shows
+  `Signal: ... voice detected`.
+
+## How to know it is scanning / listening
+
+- **SCANNING** (blue badge): the spectrum trace redraws every ~0.3 s, the big
+  frequency changes as it steps through each 2 MHz chunk, and the status line
+  says `Scanning <band> ... pass N`. The header shows `pass N` and how many
+  internal spurs are being ignored.
+- **CHECKING** (amber badge): a candidate was found; it shows the frequency,
+  mode and SNR for the ~1.2 s audio verification. The log records each
+  rejected candidate as `no voice (...)` in the log file, and each completed
+  pass as `Pass N complete: ... chunks, ... candidate(s) checked`.
+- **LISTENING** (green badge): it stopped on voice, the frequency/mode/SNR and
+  **VOICE** appear, the audio-monitor bars move, and the log shows
+  `Signal: ... voice detected` and `Audio output started.`
+- **Persistent log:** `~/.config/hamscan/hamscan.log` records every start,
+  pass completion, checked candidate, signal hit, and audio start/failure.
+  Run `tail -f ~/.config/hamscan/hamscan.log` to watch it live.
+- If you enabled many bands it takes longer per pass; 10m/6m/2m/70cm are the
+  usual starting set. Indoor reception may only produce noise/carriers for a
+  while — use **Test Audio (beep)** to verify the speaker independently.
 
 ## Files
 

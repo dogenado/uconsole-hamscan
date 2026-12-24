@@ -121,6 +121,9 @@ class ScannerEngine:
         self.volume = 0.8
 
         self._lock = threading.RLock()
+        self._log_file = Path.home() / ".config" / "hamscan" / "hamscan.log"
+        self._pass_checks = 0
+        self._pass_chunks = 0
         self.enabled = set(b["id"] for b in BANDS if b.get("default") and not b.get("hidden"))
         self.scanning = threading.Event()
         self.running = True
@@ -197,8 +200,19 @@ class ScannerEngine:
 
     # ---------------- public controls ----------------
 
-    def _log(self, msg):
-        self.q.put(("log", time.strftime("%H:%M:%S ") + str(msg)))
+    def _log(self, msg, quiet=False):
+        line = time.strftime("%H:%M:%S ") + str(msg)
+        try:
+            self._log_file.parent.mkdir(parents=True, exist_ok=True)
+            if self._log_file.exists() and self._log_file.stat().st_size > 1_500_000:
+                tail = self._log_file.read_text(errors="ignore").splitlines()[-500:]
+                self._log_file.write_text("\n".join(tail) + "\n")
+            with open(self._log_file, "a") as f:
+                f.write(time.strftime("%Y-%m-%d ") + line + "\n")
+        except Exception:
+            pass
+        if not quiet:
+            self.q.put(("log", line))
 
     def _emit(self, **kw):
         with self._lock:
@@ -224,10 +238,17 @@ class ScannerEngine:
                 self._emit(state="idle", message="Select at least one band first.")
                 return
             self.pass_num = 0
+            self._pass_checks = 0
+            self._pass_chunks = 0
             self.resume_evt.clear()
             self.sdrpp_evt.clear()
             self.scanning.set()
-        self._log("Starting scan.")
+            bands = ", ".join(b["id"] for b in BANDS if b["id"] in self.enabled)
+            n_chunks = len(self._build_plan())
+        self._log(
+            f"Starting scan: bands=[{bands}] threshold={self.threshold_db:.1f} dB "
+            f"gain={self.gain_db:.1f} dB chunks/pass={n_chunks}"
+        )
 
     def stop_scan(self):
         self.scanning.clear()
@@ -492,9 +513,12 @@ class ScannerEngine:
 
         narrow_pool = {}
         restart_loop = False
+        self._pass_chunks = 0
+        self._pass_checks = 0
         for band, center, lo, hi in plan:
             if not self.scanning.is_set() or not self.running:
                 break
+            self._pass_chunks += 1
             # capture one chunk
             try:
                 self._ensure_dev()
@@ -569,6 +593,10 @@ class ScannerEngine:
                 return
 
         self.pass_num += 1
+        self._log(
+            f"Pass {self.pass_num} complete: {self._pass_chunks} chunks, "
+            f"{self._pass_checks} candidate(s) checked, {len(self._reject)} skipped"
+        )
         self._emit(pass_num=self.pass_num)
 
     def _handle_device_error(self, exc):
@@ -627,12 +655,14 @@ class ScannerEngine:
                 "vals": [round(float(v), 1) for v in vals],
                 "peaks": peaks,
             },
-            message=f"Scanning {band['name']} band ({band['summary']}) - {fmt_freq(center)} MHz",
+            message=f"Scanning {band['name']} band ({band['summary']}) - {fmt_freq(center)} MHz  ·  pass {self.pass_num + 1}",
         )
 
     def _verify_and_listen(self, band, freq, snr, width):
         modes = self._modes_for_candidate(band, freq, width)
+        self._pass_checks += 1
         self._close_dev()
+        last_label = "no audio"
         for mode in modes:
             if not self.scanning.is_set() or not self.running:
                 return "stopped"
@@ -659,10 +689,16 @@ class ScannerEngine:
                 continue
             x = s16_to_float(audio)
             label, metrics = classify_audio(x)
+            last_label = label
             if label == "voice" or (label == "digital" and self.stop_on_digital):
                 return self._listen_loop(proc, band, freq, snr, mode, tune_hz, label, metrics)
             self._stop_proc(proc)
         self._reject_freq(freq, REJECT_SECONDS)
+        self._log(
+            f"Checked {fmt_freq(freq)} MHz [{'/'.join(m.upper() for m in modes)}] "
+            f"SNR {snr:.1f} dB -> no voice ({last_label})",
+            quiet=True,
+        )
         if self.scanning.is_set():
             self._emit(
                 state="scanning",
@@ -674,11 +710,15 @@ class ScannerEngine:
         return "failed"
 
     def _listen_loop(self, proc, band, freq, snr, mode, tune_hz, label, metrics):
-        self.audio.start()
+        audio_ok = self.audio.start()
         self._log(
             f"Signal: {fmt_freq(tune_hz)} MHz ({band['name']}, {mode.upper()}) "
             f"- {label} detected, SNR {snr:.1f} dB"
         )
+        if audio_ok:
+            self._log("Audio output started.")
+        else:
+            self._log("Audio output FAILED to start - check PipeWire/speaker volume.")
         self._emit(
             state="listening",
             band=band["name"],
