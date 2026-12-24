@@ -1,0 +1,41 @@
+#!/bin/bash
+# Install HamScan system-wide for the current desktop user.
+set -euo pipefail
+SRC="$(cd "$(dirname "$0")" && pwd)"
+APP_DIR="/opt/hamscan"
+
+sudo mkdir -p "$APP_DIR"
+sudo rm -rf "$APP_DIR/hamscan"
+sudo cp -a "$SRC/hamscan" "$APP_DIR/hamscan"
+sudo find "$APP_DIR/hamscan" -name "__pycache__" -type d -prune -exec rm -rf {} +
+sudo find "$APP_DIR/hamscan" -name "*.pyc" -delete
+sudo chown -R root:root "$APP_DIR"
+sudo chmod -R a+rX "$APP_DIR"
+
+sudo install -m 0755 "$SRC/launcher.sh" /usr/local/bin/hamscan
+sudo install -m 0755 "$SRC/uconsole-audio-fix.sh" /usr/local/bin/uconsole-audio-fix
+sudo mkdir -p /usr/share/icons/hicolor/128x128/apps
+sudo install -m 0644 "$SRC/hamscan/icon.png" /usr/share/icons/hicolor/128x128/apps/hamscan.png
+sudo install -m 0644 "$SRC/hamscan.desktop" /usr/share/applications/hamscan.desktop
+
+mkdir -p "$HOME/.config/autostart"
+cat > "$HOME/.config/autostart/uconsole-audio-fix.desktop" <<'EOF'
+[Desktop Entry]
+Type=Application
+Name=uConsole audio sink fix
+Exec=/usr/local/bin/uconsole-audio-fix
+Terminal=false
+NoDisplay=true
+X-GNOME-Autostart-enabled=true
+EOF
+
+# desktop database / icon cache are optional
+if command -v update-desktop-database >/dev/null 2>&1; then
+    sudo update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    sudo gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+
+echo "HamScan installed."
+echo "Run it from the desktop/rofi as 'hamscan' or type: hamscan"

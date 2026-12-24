@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=HamScan
+GenericName=Ham Band Scanner
+Comment=Scan ham radio bands and stop on voice activity
+Exec=hamscan
+Icon=hamscan
+Terminal=false
+Categories=AudioVideo;Audio;Network;
+StartupNotify=false

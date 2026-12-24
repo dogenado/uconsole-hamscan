@@ -1,0 +1,872 @@
+"""Tkinter GUI for HamScan (designed for the 1280x720 uConsole display)."""
+
+import json
+import queue
+import time
+import tkinter as tk
+from collections import deque
+from pathlib import Path
+from tkinter import font as tkfont
+
+from bands import BANDS
+from engine import DEFAULT_THRESHOLD_DB, ScannerEngine, fmt_freq
+
+BG = "#080c11"
+PANEL = "#111821"
+PANEL2 = "#18222f"
+PANEL3 = "#1f2c3c"
+BORDER = "#2b3a4d"
+TEXT = "#e8eff7"
+MUTED = "#8393a7"
+DIM = "#58687b"
+ACCENT = "#38bdf8"
+GREEN = "#34d399"
+GREEN_DARK = "#0f3d2e"
+AMBER = "#fbbf24"
+RED = "#f87171"
+PINK = "#fb7185"
+
+STATE_LABELS = {
+    "idle": ("IDLE", DIM, PANEL3),
+    "scanning": ("SCANNING", BG, ACCENT),
+    "checking": ("CHECKING", BG, AMBER),
+    "listening": ("LISTENING", BG, GREEN),
+    "sdrpp": ("SDR++ OPEN", BG, PINK),
+    "error": ("ERROR", BG, RED),
+}
+
+
+class HScaleCanvas(tk.Canvas):
+    """Simple dark horizontal slider for the touch-friendly uConsole UI."""
+
+    def __init__(self, parent, width, height, minv, maxv, step, value, command,
+                 bg=PANEL, accent=ACCENT, track="#0a1119", knob=TEXT):
+        super().__init__(parent, width=width, height=height, bg=bg, highlightthickness=0, bd=0, cursor="hand2")
+        self.w = width
+        self.h = height
+        self.minv = float(minv)
+        self.maxv = float(maxv)
+        self.step = float(step)
+        self.value = float(value)
+        self.command = command
+        self.accent = accent
+        self.track = track
+        self.knob = knob
+        self.pad = 9
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<B1-Motion>", self._on_click)
+        self.bind("<ButtonRelease-1>", self._on_click)
+        self._snap()
+        self._draw()
+
+    def _snap(self):
+        v = round((self.value - self.minv) / self.step) * self.step + self.minv
+        self.value = max(self.minv, min(self.maxv, round(v, 4)))
+
+    def _draw(self):
+        self.delete("all")
+        cy = self.h / 2.0
+        x0, x1 = self.pad, self.w - self.pad
+        frac = (self.value - self.minv) / max(1e-9, self.maxv - self.minv)
+        kx = x0 + frac * (x1 - x0)
+        self.create_rectangle(x0, cy - 3, x1, cy + 3, fill=self.track, outline=BORDER)
+        if kx > x0:
+            self.create_rectangle(x0, cy - 3, kx, cy + 3, fill=self.accent, outline="")
+        r = 7
+        self.create_oval(kx - r, cy - r, kx + r, cy + r, fill=self.knob, outline=self.accent, width=2)
+
+    def _on_click(self, event):
+        x = max(self.pad, min(self.w - self.pad, event.x))
+        frac = (x - self.pad) / max(1, self.w - 2 * self.pad)
+        val = self.minv + frac * (self.maxv - self.minv)
+        old = self.value
+        self.value = val
+        self._snap()
+        self._draw()
+        if self.command and self.value != old:
+            self.command(self.value)
+
+    def set_value(self, value):
+        self.value = float(value)
+        self._snap()
+        self._draw()
+
+
+class HamScanGUI:
+    def __init__(self, root):
+        self.root = root
+        self.q = queue.Queue()
+        self.state_path = Path.home() / ".config" / "hamscan" / "state.json"
+        self.visible_bands = [b for b in BANDS if not b.get("hidden")]
+        self.band_enabled = set(b["id"] for b in self.visible_bands if b.get("default"))
+        self.prev_state = None
+        self.status = {
+            "state": "idle",
+            "message": "Choose bands, then press Start Scan.",
+            "enabled_bands": sorted(self.band_enabled),
+            "spur_count": 0,
+        }
+        self.level_history = deque(maxlen=90)
+        self._load_state()
+
+        self.engine = ScannerEngine(self.q)
+        self.engine.set_bands(self.band_enabled)
+        self.engine.set_threshold(self.threshold_value)
+        self.engine.set_auto_resume(self.auto_resume_value)
+        self.engine.set_stop_on_digital(self.digital_value)
+        self.engine.set_volume(self.volume_percent / 100.0)
+
+        self._build_ui()
+        self._apply_band_styles()
+        self.root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.root.bind("<Return>", self._on_enter)
+        self.root.bind("<space>", self._on_enter)
+        self.root.bind("<Escape>", lambda e: self._on_stop())
+        self.root.bind("s", lambda e: self._on_sdrpp())
+        self.root.bind("S", lambda e: self._on_sdrpp())
+        self.root.bind("q", lambda e: self.on_close())
+        self.root.bind("Q", lambda e: self.on_close())
+        self.root.after(50, self._pump)
+        self._draw_spectrum()
+        self._update_action_bar()
+
+    # ---------------- persistence ----------------
+
+    def _load_state(self):
+        self.threshold_value = DEFAULT_THRESHOLD_DB
+        self.auto_resume_value = True
+        self.digital_value = False
+        self.volume_percent = 80
+        try:
+            if self.state_path.exists():
+                data = json.loads(self.state_path.read_text())
+                ids = set(b["id"] for b in self.visible_bands)
+                bands = [b for b in data.get("bands", []) if b in ids]
+                if bands:
+                    self.band_enabled = set(bands)
+                self.threshold_value = float(data.get("threshold_db", self.threshold_value))
+                self.auto_resume_value = bool(data.get("auto_resume", self.auto_resume_value))
+                self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
+                self.volume_percent = int(data.get("volume", self.volume_percent))
+        except Exception:
+            pass
+        self.threshold_value = max(5.0, min(20.0, self.threshold_value))
+        self.volume_percent = max(0, min(100, self.volume_percent))
+
+    def _save_state(self):
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            data = {
+                "bands": sorted(self.band_enabled),
+                "threshold_db": self.threshold_value,
+                "auto_resume": self.auto_resume_value,
+                "stop_on_digital": self.digital_value,
+                "volume": self.volume_percent,
+            }
+            self.state_path.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
+
+    # ---------------- UI construction ----------------
+
+    def _font(self, size, weight="normal", family="DejaVu Sans Mono"):
+        return tkfont.Font(family=family, size=size, weight=weight)
+
+    def _build_ui(self):
+        self.root.title("HamScan")
+        self.root.configure(bg=BG)
+        self.root.geometry("1280x720+0+0")
+        try:
+            self.root.attributes("-fullscreen", True)
+        except Exception:
+            pass
+
+        f_title = self._font(18, "bold")
+        f_sub = self._font(10)
+        f_band = self._font(10, "bold")
+        f_small = self._font(9)
+        f_smallb = self._font(9, "bold")
+        f_big = self._font(34, "bold")
+        f_med = self._font(14, "bold")
+        f_medn = self._font(12)
+        f_btn = self._font(12, "bold")
+        f_log = self._font(9)
+
+        # ---------- top bar ----------
+        top = tk.Frame(self.root, bg=PANEL, height=58)
+        top.pack(side="top", fill="x")
+        top.pack_propagate(False)
+        tk.Frame(self.root, bg=BORDER, height=1).pack(side="top", fill="x")
+        tk.Label(top, text="HAMSCAN", bg=PANEL, fg=TEXT, font=f_title).pack(side="left", padx=(16, 8))
+        tk.Label(top, text="uConsole · RTL-SDR band scanner", bg=PANEL, fg=MUTED, font=f_sub).pack(
+            side="left", padx=(0, 12)
+        )
+
+        self.quit_btn = tk.Button(
+            top,
+            text="Quit",
+            command=self.on_close,
+            bg=PANEL2,
+            fg=MUTED,
+            activebackground=PANEL3,
+            activeforeground=TEXT,
+            font=f_smallb,
+            relief="flat",
+            bd=0,
+            padx=10,
+            pady=4,
+            cursor="hand2",
+        )
+        self.quit_btn.pack(side="right", padx=(4, 14))
+
+        self.state_label = tk.Label(top, text="IDLE", bg=PANEL3, fg=MUTED, font=f_smallb, padx=14, pady=5)
+        self.state_label.pack(side="right", padx=8)
+
+        self.spur_label = tk.Label(top, text="", bg=PANEL, fg=MUTED, font=f_small)
+        self.spur_label.pack(side="right", padx=10)
+
+        tk.Label(
+            top,
+            text="Enter Start/Resume · S SDR++ · Esc Stop · Q Quit",
+            bg=PANEL,
+            fg=DIM,
+            font=f_small,
+        ).pack(side="right", padx=8)
+
+        # ---------- main content ----------
+        content = tk.Frame(self.root, bg=BG)
+        content.pack(side="top", fill="both", expand=True, padx=10, pady=8)
+
+        # left panel
+        left = tk.Frame(content, bg=PANEL, width=424, highlightthickness=1, highlightbackground=BORDER)
+        left.pack(side="left", fill="y", padx=(0, 8))
+        left.pack_propagate(False)
+
+        hdr = tk.Frame(left, bg=PANEL)
+        hdr.pack(fill="x", padx=12, pady=(10, 4))
+        tk.Label(hdr, text="BANDS", bg=PANEL, fg=TEXT, font=f_med, anchor="w").pack(side="left")
+        tk.Label(hdr, text="click to toggle", bg=PANEL, fg=DIM, font=f_small).pack(side="right")
+
+        bands_frame = tk.Frame(left, bg=PANEL)
+        bands_frame.pack(fill="x", padx=10, pady=(0, 2))
+        self.band_buttons = {}
+        for b in self.visible_bands:
+            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=36)
+            row.pack(fill="x", pady=2)
+            row.pack_propagate(False)
+            btn = tk.Button(
+                row,
+                text=self._band_text(b, b["id"] in self.band_enabled),
+                anchor="w",
+                bg=PANEL2,
+                fg=TEXT,
+                activebackground=PANEL3,
+                activeforeground=TEXT,
+                font=f_band,
+                relief="flat",
+                bd=0,
+                padx=8,
+                pady=0,
+                cursor="hand2",
+                command=lambda bid=b["id"]: self._toggle_band(bid),
+            )
+            btn.pack(fill="both", expand=True)
+            self.band_buttons[b["id"]] = btn
+
+        quick = tk.Frame(left, bg=PANEL)
+        quick.pack(fill="x", padx=10, pady=(2, 4))
+        for label, ids in (
+            ("Common", ["10m", "6m", "2m", "70cm"]),
+            ("All", [b["id"] for b in self.visible_bands]),
+            ("None", []),
+        ):
+            tk.Button(
+                quick,
+                text=label,
+                command=lambda ids=ids: self._set_bands(ids),
+                bg=PANEL2,
+                fg=MUTED,
+                activebackground=PANEL3,
+                activeforeground=TEXT,
+                font=f_smallb,
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=4,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
+
+        tk.Frame(left, bg=BORDER, height=1).pack(fill="x", padx=12, pady=(2, 6))
+
+        # sensitivity
+        srow = tk.Frame(left, bg=PANEL)
+        srow.pack(fill="x", padx=12, pady=(0, 0))
+        tk.Label(srow, text="Signal threshold", bg=PANEL, fg=TEXT, font=f_smallb).pack(side="left")
+        self.thresh_label = tk.Label(
+            srow, text=f"{self.threshold_value:.1f} dB", bg=PANEL, fg=ACCENT, font=f_smallb
+        )
+        self.thresh_label.pack(side="right")
+        self.thresh_scale = HScaleCanvas(
+            left,
+            width=392,
+            height=26,
+            minv=5.0,
+            maxv=20.0,
+            step=0.5,
+            value=self.threshold_value,
+            command=self._on_threshold,
+            bg=PANEL,
+            accent=ACCENT,
+        )
+        self.thresh_scale.pack(anchor="w", padx=10, pady=(0, 0))
+
+        # options
+        opts = tk.Frame(left, bg=PANEL)
+        opts.pack(fill="x", padx=12, pady=(2, 0))
+        self.auto_var = tk.BooleanVar(value=self.auto_resume_value)
+        self.digital_var = tk.BooleanVar(value=self.digital_value)
+        cb_style = dict(
+            bg=PANEL,
+            fg=TEXT,
+            selectcolor=PANEL3,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            highlightthickness=0,
+            bd=0,
+            font=f_small,
+            anchor="w",
+        )
+        tk.Checkbutton(
+            opts,
+            text="Auto-resume when signal ends (~8 s)",
+            variable=self.auto_var,
+            command=self._on_auto_resume,
+            **cb_style,
+        ).pack(fill="x")
+        tk.Checkbutton(
+            opts,
+            text="Also stop on digital signals",
+            variable=self.digital_var,
+            command=self._on_digital,
+            **cb_style,
+        ).pack(fill="x")
+
+        tk.Label(
+            left,
+            text="RTL-SDR R820T2 · 2.4 MS/s · gain 19.7 dB",
+            bg=PANEL,
+            fg=DIM,
+            font=f_small,
+        ).pack(side="bottom", anchor="w", padx=12, pady=(0, 8))
+
+        # right panel
+        right = tk.Frame(content, bg=BG)
+        right.pack(side="left", fill="both", expand=True)
+
+        # status card
+        card = tk.Frame(right, bg=PANEL, height=124, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x")
+        card.pack_propagate(False)
+
+        left_card = tk.Frame(card, bg=PANEL)
+        left_card.pack(side="left", fill="both", expand=True, padx=14, pady=8)
+        self.freq_label = tk.Label(left_card, text="---.---.---", bg=PANEL, fg=TEXT, font=f_big, anchor="w")
+        self.freq_label.pack(anchor="w")
+        self.meta_label = tk.Label(left_card, text="MHz", bg=PANEL, fg=MUTED, font=f_medn, anchor="w")
+        self.meta_label.pack(anchor="w", pady=(0, 2))
+        self.msg_label = tk.Label(
+            left_card,
+            text=self.status["message"],
+            bg=PANEL,
+            fg=MUTED,
+            font=f_small,
+            anchor="w",
+            justify="left",
+        )
+        self.msg_label.pack(anchor="w", fill="x")
+
+        right_card = tk.Frame(card, bg=PANEL, width=210)
+        right_card.pack(side="right", fill="y", padx=14, pady=10)
+        right_card.pack_propagate(False)
+        self.snr_label = tk.Label(right_card, text="SNR  --", bg=PANEL, fg=ACCENT, font=f_med, anchor="e")
+        self.snr_label.pack(anchor="e")
+        self.class_label = tk.Label(right_card, text="", bg=PANEL, fg=GREEN, font=f_smallb, anchor="e")
+        self.class_label.pack(anchor="e", pady=(2, 6))
+        self.level_canvas = tk.Canvas(right_card, width=182, height=16, bg=PANEL3, highlightthickness=0)
+        self.level_canvas.pack(anchor="e")
+        self.level_fill = self.level_canvas.create_rectangle(0, 0, 0, 16, fill=GREEN, width=0)
+        self.age_label = tk.Label(right_card, text="", bg=PANEL, fg=DIM, font=f_small, anchor="e")
+        self.age_label.pack(anchor="e", pady=(4, 0))
+
+        # spectrum canvas
+        spec_wrap = tk.Frame(right, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        spec_wrap.pack(fill="both", expand=True, pady=(8, 8))
+        self.spectrum_canvas = tk.Canvas(spec_wrap, bg="#05090d", highlightthickness=0, height=300)
+        self.spectrum_canvas.pack(fill="both", expand=True)
+        self.spectrum_canvas.bind("<Configure>", lambda e: self._draw_spectrum())
+
+        # log panel
+        log_wrap = tk.Frame(right, bg=PANEL, height=112, highlightthickness=1, highlightbackground=BORDER)
+        log_wrap.pack(fill="x")
+        log_wrap.pack_propagate(False)
+        tk.Label(log_wrap, text="LOG", bg=PANEL, fg=DIM, font=f_smallb).pack(anchor="w", padx=8, pady=(4, 0))
+        self.log_text = tk.Text(
+            log_wrap,
+            bg=PANEL,
+            fg=MUTED,
+            font=f_log,
+            relief="flat",
+            bd=0,
+            highlightthickness=0,
+            height=5,
+            wrap="none",
+            state="disabled",
+        )
+        self.log_text.pack(fill="both", expand=True, padx=8, pady=(0, 4))
+        self.log_text.tag_configure("ok", foreground=GREEN)
+        self.log_text.tag_configure("warn", foreground=AMBER)
+        self.log_text.tag_configure("err", foreground=RED)
+
+        # action bar
+        action = tk.Frame(right, bg=BG, height=62)
+        action.pack(fill="x", pady=(8, 0))
+        action.pack_propagate(False)
+        self.action_frame = tk.Frame(action, bg=BG)
+        self.action_frame.pack(side="left", fill="both", expand=True)
+
+        vol_frame = tk.Frame(action, bg=BG)
+        vol_frame.pack(side="right", fill="y", padx=(8, 0))
+        self.vol_label = tk.Label(
+            vol_frame, text=f"VOL {self.volume_percent}%", bg=BG, fg=MUTED, font=f_smallb
+        )
+        self.vol_label.pack(anchor="e")
+        self.vol_scale = HScaleCanvas(
+            vol_frame,
+            width=154,
+            height=26,
+            minv=0,
+            maxv=100,
+            step=1,
+            value=self.volume_percent,
+            command=self._on_volume,
+            bg=BG,
+            accent=ACCENT,
+        )
+        self.vol_scale.pack(anchor="e")
+
+    def _band_text(self, band, enabled):
+        mark = "●" if enabled else "○"
+        start = band["start"] / 1e6
+        stop = band["stop"] / 1e6
+        if band["id"] == "12m":
+            rng = "24.890–24.990"
+        elif band["id"] == "1.25m":
+            rng = "222.000–225.000"
+        elif band["id"] == "23cm":
+            rng = "1240–1300"
+        else:
+            rng = f"{start:.3f}–{stop:.3f}"
+        summary = {
+            "70cm": "FM / SSB / dig",
+            "33cm": "FM / digital (US)",
+            "23cm": "FM / SSB / dig",
+        }.get(band["id"], band["summary"])
+        return f"{mark}  {band['name']:<5} {rng:>17}  {summary}"
+
+    # ---------------- UI callbacks ----------------
+
+    def _toggle_band(self, bid):
+        if bid in self.band_enabled:
+            self.band_enabled.discard(bid)
+        else:
+            self.band_enabled.add(bid)
+        self.engine.set_bands(self.band_enabled)
+        self._apply_band_styles()
+        self._save_state()
+
+    def _set_bands(self, ids):
+        ids = set(ids)
+        if ids == self.band_enabled:
+            return
+        self.band_enabled = ids
+        self.engine.set_bands(self.band_enabled)
+        self._apply_band_styles()
+        self._save_state()
+
+    def _apply_band_styles(self):
+        for b in self.visible_bands:
+            bid = b["id"]
+            on = bid in self.band_enabled
+            btn = self.band_buttons[bid]
+            btn.configure(
+                text=self._band_text(b, on),
+                bg=GREEN_DARK if on else PANEL2,
+                fg=TEXT if on else MUTED,
+            )
+
+    def _on_threshold(self, val):
+        self.threshold_value = float(val)
+        self.thresh_label.configure(text=f"{self.threshold_value:.1f} dB")
+        self.engine.set_threshold(self.threshold_value)
+        self._save_state()
+
+    def _on_auto_resume(self):
+        self.auto_resume_value = bool(self.auto_var.get())
+        self.engine.set_auto_resume(self.auto_resume_value)
+        self._save_state()
+
+    def _on_digital(self):
+        self.digital_value = bool(self.digital_var.get())
+        self.engine.set_stop_on_digital(self.digital_value)
+        self._save_state()
+
+    def _on_volume(self, val):
+        self.volume_percent = int(float(val))
+        self.vol_label.configure(text=f"VOL {self.volume_percent}%")
+        self.engine.set_volume(self.volume_percent / 100.0)
+        self._save_state()
+
+    def _on_start(self):
+        if not self.band_enabled:
+            self._append_log("Select at least one band first.", "warn")
+            return
+        self.engine.start_scan()
+
+    def _on_stop(self):
+        st = self.status.get("state")
+        if st in ("scanning", "checking", "listening", "sdrpp", "error"):
+            self.engine.stop_scan()
+
+    def _on_resume(self):
+        self.engine.resume_scan()
+
+    def _on_sdrpp(self):
+        if self.status.get("state") == "listening":
+            self.engine.open_in_sdrpp()
+
+    def _on_enter(self, _event=None):
+        st = self.status.get("state")
+        if st in ("idle", "error"):
+            self._on_start()
+        elif st == "listening":
+            self._on_resume()
+        return "break"
+
+    def _on_close_sdrpp(self):
+        self.engine.close_sdrpp()
+
+    def on_close(self):
+        self._save_state()
+        try:
+            self.engine.shutdown()
+        except Exception:
+            pass
+        try:
+            self.root.destroy()
+        except Exception:
+            pass
+
+    # ---------------- event pump ----------------
+
+    def _pump(self):
+        latest_status = None
+        try:
+            for _ in range(80):
+                try:
+                    typ, payload = self.q.get_nowait()
+                except queue.Empty:
+                    break
+                if typ == "log":
+                    self._append_log(payload)
+                elif typ == "status":
+                    latest_status = payload
+        except Exception:
+            pass
+        if latest_status is not None:
+            self._apply_status(latest_status)
+        self.root.after(50, self._pump)
+
+    def _append_log(self, msg, tag=None):
+        try:
+            self.log_text.configure(state="normal")
+            self.log_text.insert("end", msg.rstrip() + "\n", tag or "")
+            lines = int(self.log_text.index("end-1c").split(".")[0])
+            if lines > 120:
+                self.log_text.delete("1.0", f"{lines-100}.0")
+            self.log_text.see("end")
+            self.log_text.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _apply_status(self, st):
+        prev_state = self.prev_state
+        self.status = st
+        state = st.get("state", "idle")
+        if state == "listening" and prev_state != "listening":
+            self.level_history.clear()
+        if state == "listening":
+            self.level_history.append(float(st.get("level") or 0.0))
+        label, fg, bg = STATE_LABELS.get(state, ("?", TEXT, PANEL3))
+        self.state_label.configure(text=label, fg=fg, bg=bg)
+        if state == "sdrpp" and prev_state != "sdrpp":
+            try:
+                self.root.withdraw()
+            except Exception:
+                pass
+        elif state != "sdrpp" and prev_state == "sdrpp":
+            try:
+                self.root.deiconify()
+                self.root.attributes("-fullscreen", True)
+            except Exception:
+                pass
+
+        freq = st.get("freq")
+        self.freq_label.configure(text=fmt_freq(freq) if freq else "---.---.---")
+        band = st.get("band")
+        mode = st.get("mode")
+        parts = ["MHz"]
+        if band:
+            parts.append(f"{band} band")
+        if mode:
+            parts.append(mode.upper())
+        if state == "listening" and st.get("label"):
+            parts.append(st["label"].upper())
+        self.meta_label.configure(text="  ·  ".join(parts))
+        self.msg_label.configure(text=st.get("message", ""))
+
+        snr = st.get("snr")
+        self.snr_label.configure(text=f"SNR {snr:5.1f} dB" if snr is not None else "SNR  --")
+        if state == "listening":
+            lab = (st.get("label") or "").upper()
+            color = GREEN if lab == "VOICE" else AMBER if lab == "DIGITAL" else MUTED
+            self.class_label.configure(text=lab or "AUDIO", fg=color)
+        elif state == "checking":
+            self.class_label.configure(text="VERIFYING AUDIO", fg=AMBER)
+        elif state == "sdrpp":
+            self.class_label.configure(text="EXTERNAL APP", fg=PINK)
+        else:
+            self.class_label.configure(text="")
+
+        lvl = max(0.0, min(1.0, float(st.get("level") or 0.0)))
+        self.level_canvas.coords(self.level_fill, 0, 0, int(182 * lvl), 16)
+        self.level_canvas.itemconfigure(self.level_fill, fill=GREEN if state == "listening" else ACCENT)
+
+        if state == "listening":
+            age = st.get("voice_age")
+            auto = "auto-resume in %.0fs" % max(0.0, 8.0 - age) if (age is not None and self.auto_resume_value) else ""
+            self.age_label.configure(text=auto)
+        else:
+            self.age_label.configure(text="")
+
+        spurs = st.get("spur_count") or 0
+        self.spur_label.configure(text=f"internal spurs ignored: {spurs}" if spurs else "")
+        self._update_action_bar(state)
+        self._draw_spectrum()
+        self.prev_state = state
+
+    def _update_action_bar(self, state=None):
+        if state is None:
+            state = self.status.get("state", "idle")
+        for child in self.action_frame.winfo_children():
+            child.destroy()
+        f_bigbtn = self._font(12, "bold")
+        f_btn = self._font(10, "bold")
+
+        def btn(parent, text, cmd, bg, fg, padx=16, pady=8, font=None):
+            return tk.Button(
+                parent,
+                text=text,
+                command=cmd,
+                bg=bg,
+                fg=fg,
+                activebackground=PANEL3,
+                activeforeground=TEXT,
+                font=font or f_bigbtn,
+                relief="flat",
+                bd=0,
+                padx=padx,
+                pady=pady,
+                cursor="hand2",
+            )
+
+        if state in ("idle", "error"):
+            btn(self.action_frame, "▶  START SCAN", self._on_start, GREEN, BG, padx=26).pack(side="left", fill="y")
+        elif state in ("scanning", "checking"):
+            btn(self.action_frame, "■  STOP SCAN", self._on_stop, PANEL3, TEXT, padx=22).pack(side="left", fill="y")
+            tk.Label(
+                self.action_frame,
+                text="Listening is automatic when voice is found",
+                bg=BG,
+                fg=DIM,
+                font=f_btn,
+            ).pack(side="left", padx=14)
+        elif state == "listening":
+            btn(self.action_frame, "▶  RESUME SCAN", self._on_resume, GREEN, BG, padx=20).pack(side="left", fill="y")
+            btn(self.action_frame, "Open in SDR++ Brown", self._on_sdrpp, PANEL3, TEXT, padx=12, pady=8, font=f_btn).pack(
+                side="left", padx=(8, 0), fill="y"
+            )
+            btn(self.action_frame, "−1k", lambda: self.engine.retune(-1000), PANEL2, TEXT, padx=8, pady=8, font=f_btn).pack(
+                side="left", padx=(8, 0), fill="y"
+            )
+            btn(self.action_frame, "+1k", lambda: self.engine.retune(1000), PANEL2, TEXT, padx=8, pady=8, font=f_btn).pack(
+                side="left", padx=(4, 0), fill="y"
+            )
+        elif state == "sdrpp":
+            btn(self.action_frame, "Close SDR++ & return", self._on_close_sdrpp, PINK, BG, padx=18).pack(
+                side="left", fill="y"
+            )
+            btn(self.action_frame, "■  STOP", self._on_stop, PANEL3, TEXT, padx=14).pack(side="left", padx=(8, 0), fill="y")
+
+    # ---------------- canvas drawing ----------------
+
+    def _draw_spectrum(self):
+        c = self.spectrum_canvas
+        try:
+            w = c.winfo_width()
+            h = c.winfo_height()
+        except Exception:
+            return
+        if w < 20 or h < 20:
+            return
+        c.delete("all")
+        st = self.status
+        state = st.get("state", "idle")
+        pad_l, pad_r, pad_t, pad_b = 48, 14, 26, 26
+
+        if state == "listening":
+            self._draw_audio_monitor(c, w, h, st)
+            return
+
+        # background grid
+        for db in (0, 10, 20, 30, 40):
+            y = h - pad_b - (db / 45.0) * (h - pad_t - pad_b)
+            c.create_line(pad_l, y, w - pad_r, y, fill="#16212d")
+            c.create_text(pad_l - 6, y, text=f"{db}", anchor="e", fill=DIM, font=("DejaVu Sans Mono", 8))
+
+        spec = st.get("spectrum")
+        if not spec or not spec.get("vals"):
+            # idle / error placeholder
+            title = "RTL-SDR scanner ready" if state in ("idle", "error") else "Waiting for spectrum..."
+            c.create_text(w // 2, h // 2 - 10, text=title, fill=MUTED, font=("DejaVu Sans Mono", 14, "bold"))
+            c.create_text(
+                w // 2,
+                h // 2 + 18,
+                text="Select one or more ham bands on the left, then press START SCAN.",
+                fill=DIM,
+                font=("DejaVu Sans Mono", 10),
+            )
+            return
+        vals = spec["vals"]
+        n = len(vals)
+        lo, hi = spec["lo"], spec["hi"]
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+
+        def x_of(freq):
+            return pad_l + (freq - lo) / max(1.0, hi - lo) * plot_w
+
+        def y_of(db):
+            db = max(-5.0, min(45.0, db))
+            return h - pad_b - ((db + 5.0) / 50.0) * plot_h
+
+        # filled area
+        pts = []
+        for i, v in enumerate(vals):
+            f = lo + (hi - lo) * i / max(1, n - 1)
+            pts.extend([x_of(f), y_of(v)])
+        if len(pts) >= 4:
+            base_y = h - pad_b
+            poly = [pad_l, base_y] + pts + [w - pad_r, base_y]
+            c.create_polygon(poly, fill="#0b2a3d", outline="")
+            c.create_line(pts, fill=ACCENT, width=1.5)
+
+        # frequency ticks
+        for k in range(5):
+            frac = k / 4.0
+            f = lo + (hi - lo) * frac
+            x = pad_l + plot_w * frac
+            anchor = "w" if k == 0 else "e" if k == 4 else "center"
+            tx = pad_l if k == 0 else (w - pad_r) if k == 4 else x
+            c.create_line(x, h - pad_b, x, h - pad_b + 5, fill=DIM)
+            c.create_text(tx, h - 8, text=f"{f/1e6:.3f}", anchor=anchor, fill=MUTED, font=("DejaVu Sans Mono", 8))
+        c.create_text(w - pad_r, 10, text="MHz", anchor="e", fill=DIM, font=("DejaVu Sans Mono", 8))
+
+        # peaks (label only if there is room, strongest first)
+        labeled_x = []
+        for peak in sorted(spec.get("peaks", []), key=lambda p: -p[1]):
+            pf, psnr = peak
+            if not (lo <= pf <= hi):
+                continue
+            x = x_of(pf)
+            c.create_line(x, pad_t, x, h - pad_b, fill=AMBER, dash=(2, 3))
+            if all(abs(x - lx) > 125 for lx in labeled_x):
+                labeled_x.append(x)
+                c.create_text(
+                    min(x + 3, w - pad_r - 110),
+                    pad_t + 4,
+                    text=f"{pf/1e6:.4f} {psnr:.0f}dB",
+                    anchor="nw",
+                    fill=AMBER,
+                    font=("DejaVu Sans Mono", 8),
+                )
+
+        # checking marker
+        if state == "checking" and st.get("freq"):
+            cf = st["freq"]
+            if lo <= cf <= hi:
+                x = x_of(cf)
+                c.create_line(x, pad_t, x, h - pad_b, fill=AMBER, width=2)
+        band = st.get("band")
+        title = f"SPECTRUM  ·  {band} band" if band else "SPECTRUM"
+        center = spec.get("center") or st.get("freq")
+        if center:
+            title += f"  ·  chunk center {fmt_freq(center)} MHz"
+        if state == "checking" and st.get("freq"):
+            title += f"  ·  checking {fmt_freq(st['freq'])}"
+        c.create_text(pad_l + 4, 10, text=title, anchor="w", fill=MUTED, font=("DejaVu Sans Mono", 9, "bold"))
+
+    def _draw_audio_monitor(self, c, w, h, st):
+        pad_l, pad_r, pad_t, pad_b = 48, 14, 26, 26
+        plot_w = w - pad_l - pad_r
+        plot_h = h - pad_t - pad_b
+        base_y = h - pad_b
+        # grid
+        for frac in (0.25, 0.5, 0.75, 1.0):
+            y = base_y - frac * plot_h
+            c.create_line(pad_l, y, w - pad_r, y, fill="#16212d")
+        c.create_text(pad_l, 10, text="AUDIO MONITOR", anchor="w", fill=MUTED, font=("DejaVu Sans Mono", 9, "bold"))
+        data = list(self.level_history)
+        if not data:
+            return
+        # use roughly 2/3 of width for recent history
+        bar_slot = 6
+        count = max(1, int(plot_w / bar_slot))
+        data = data[-count:]
+        lab = (st.get("label") or "").lower()
+        color = GREEN if lab == "voice" else AMBER if lab == "digital" else ACCENT
+        x0 = pad_l + max(0, plot_w - len(data) * bar_slot)
+        for i, lvl in enumerate(data):
+            lvl = max(0.0, min(1.0, float(lvl)))
+            bh = max(2, int((lvl ** 0.7) * plot_h))
+            x = x0 + i * bar_slot
+            c.create_rectangle(x, base_y - bh, x + bar_slot - 2, base_y, fill=color, width=0)
+        # centre text
+        lab_txt = (st.get("label") or "audio").upper()
+        c.create_text(
+            w - pad_r - 4,
+            pad_t + 8,
+            text=f"{fmt_freq(st.get('freq'))} MHz  ·  {(st.get('mode') or '').upper()}  ·  {lab_txt}",
+            anchor="ne",
+            fill=color if lab == "voice" else AMBER if lab == "digital" else MUTED,
+            font=("DejaVu Sans Mono", 11, "bold"),
+        )
+        if self.auto_resume_value and st.get("voice_age") is not None:
+            left = max(0.0, 8.0 - float(st.get("voice_age") or 0.0))
+            c.create_text(
+                pad_l + 4,
+                pad_t + 8,
+                text=f"voice age {float(st.get('voice_age')):.1f}s  ·  auto-resume in {left:.1f}s",
+                anchor="nw",
+                fill=DIM,
+                font=("DejaVu Sans Mono", 8),
+            )
