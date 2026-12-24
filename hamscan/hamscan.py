@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3
 """HamScan - ham band scanner for the uConsole RTL-SDR board."""
 
 import os
