@@ -127,6 +127,7 @@ class HamScanGUI:
         self.engine.set_fast_demod(self.fast_demod_value)
         self.engine.set_priority_enabled(self.priority_enabled_value)
         self.engine.set_squelch(self.squelch_value)
+        self.engine.set_band_profiles(self.band_profiles_value)
         self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
@@ -160,6 +161,7 @@ class HamScanGUI:
         self.fast_demod_value = True
         self.priority_enabled_value = True
         self.squelch_value = 0.0
+        self.band_profiles_value = {}
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -180,6 +182,8 @@ class HamScanGUI:
                 self.fast_demod_value = bool(data.get("fast_demod", self.fast_demod_value))
                 self.priority_enabled_value = bool(data.get("priority_enabled", self.priority_enabled_value))
                 self.squelch_value = float(data.get("squelch", self.squelch_value))
+                profiles = data.get("band_profiles", self.band_profiles_value)
+                self.band_profiles_value = profiles if isinstance(profiles, dict) else {}
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
@@ -207,6 +211,7 @@ class HamScanGUI:
                 "fast_demod": self.fast_demod_value,
                 "priority_enabled": self.priority_enabled_value,
                 "squelch": self.squelch_value,
+                "band_profiles": self.band_profiles_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -403,7 +408,7 @@ class HamScanGUI:
         orow.pack(fill="x")
         tk.Checkbutton(
             orow,
-            text="Stop on digital",
+            text="Stop on digital (decoder)",
             variable=self.digital_var,
             command=self._on_digital,
             **cb_style,
@@ -1126,6 +1131,8 @@ class HamScanGUI:
         panel.pack(fill="x", padx=2, pady=4)
         backend_label = tk.Label(panel, text="", bg=PANEL, fg=GREEN, font=self._font(15, "bold"))
         backend_label.pack(anchor="w")
+        digital_backend_label = tk.Label(panel, text="", bg=PANEL, fg=GREEN, font=self._font(11, "bold"))
+        digital_backend_label.pack(anchor="w", pady=(5, 0))
         tk.Label(
             panel,
             text=(
@@ -1178,6 +1185,31 @@ class HamScanGUI:
             self._save_state()
 
         fast_check.configure(command=toggle_fast)
+
+        digital_var = tk.BooleanVar(value=self.digital_value)
+        digital_check = tk.Checkbutton(
+            panel,
+            text="Stop on real digital sync and play decoded voice (DSD-FME)",
+            variable=digital_var,
+            bg=PANEL, fg=TEXT, selectcolor=PANEL3,
+            activebackground=PANEL, activeforeground=TEXT,
+            highlightthickness=0, bd=0, font=self._font(10), anchor="w",
+        )
+        digital_check.pack(fill="x", anchor="w", pady=(0, 0))
+        tk.Label(
+            panel,
+            text="Auto sync: DMR/P25/D-Star/YSF/X2 · forced probes for NXDN, dPMR and M17. No key handling.",
+            bg=PANEL, fg=MUTED, font=self._font(9), anchor="w",
+        ).pack(anchor="w", pady=(0, 5))
+
+        def toggle_digital():
+            self.digital_value = bool(digital_var.get())
+            self.digital_var.set(self.digital_value)
+            self.engine.set_stop_on_digital(self.digital_value)
+            self._save_state()
+            refresh()
+
+        digital_check.configure(command=toggle_digital)
 
         threshold_text = tk.StringVar(value=f"VAD threshold: {self.vad_threshold_value:.2f}")
         tk.Label(panel, textvariable=threshold_text, bg=PANEL, fg=TEXT, font=self._font(11, "bold")).pack(
@@ -1282,6 +1314,18 @@ class HamScanGUI:
 
         def refresh():
             info = self.engine.vad_info()
+            dinfo = self.engine.digital_info()
+            self.digital_value = bool(dinfo["enabled"])
+            digital_var.set(self.digital_value)
+            self.digital_var.set(self.digital_value)
+            digital_backend_label.configure(
+                text=(
+                    "DIGITAL: DSD-FME sync + decoded voice"
+                    if dinfo["available"] else
+                    "DIGITAL: decoder unavailable · audio-shape fallback only"
+                ),
+                fg=GREEN if dinfo["available"] else AMBER,
+            )
             active = info["backend"] == "silero-vad"
             backend_label.configure(
                 text="ACTIVE: Silero VAD" if active else "ACTIVE: heuristic classifier",
@@ -1316,8 +1360,178 @@ class HamScanGUI:
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(12, 2))
         self._dialog_button(buttons, "Test beep", self._on_test_audio).pack(side="left", padx=(0, 8))
+        self._dialog_button(
+            buttons,
+            "Band profiles",
+            lambda: (self._close_dialog(win), self._on_band_profiles()),
+        ).pack(side="left", padx=(0, 8))
         self._dialog_button(buttons, "Close", lambda: self._close_dialog(win)).pack(side="left")
         refresh()
+
+    def _on_band_profiles(self):
+        win, body = self._new_dialog(
+            "BAND PROFILES", "Threshold and tuner gain overrides · applied on the next chunk"
+        )
+        bands = list(self.visible_bands)
+        listbox = tk.Listbox(
+            body,
+            bg=PANEL,
+            fg=TEXT,
+            selectbackground=GREEN_DARK,
+            font=self._font(10),
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            activestyle="none",
+        )
+        listbox.pack(fill="both", expand=True, padx=2, pady=(2, 8))
+        panel = tk.Frame(body, bg=PANEL)
+        panel.pack(fill="x", padx=2, pady=4)
+        override_var = tk.BooleanVar(value=False)
+        status = tk.Label(body, text="", bg=BG, fg=MUTED, font=self._font(9), anchor="w")
+        status.pack(fill="x", padx=4, pady=4)
+
+        def refresh():
+            listbox.delete(0, "end")
+            for band in bands:
+                profile = self.engine.band_profiles.get(band["id"], {})
+                mark = "override" if profile else "global"
+                threshold = profile.get("threshold_db", self.engine.threshold_db)
+                gain = profile.get("gain_db", self.engine.gain_db)
+                listbox.insert(
+                    "end",
+                    f"{band['id']:<10} threshold {threshold:5.1f} dB · gain {gain:5.1f} dB · {mark}",
+                )
+
+        def selected_band():
+            selection = listbox.curselection()
+            if selection:
+                return bands[int(selection[0])]
+            return bands[0] if bands else None
+
+        threshold_value = tk.StringVar()
+        gain_value = tk.StringVar()
+        tk.Label(panel, textvariable=threshold_value, bg=PANEL, fg=TEXT, font=self._font(10)).grid(
+            row=0, column=0, sticky="w", padx=12, pady=(12, 0)
+        )
+        tk.Label(panel, textvariable=gain_value, bg=PANEL, fg=TEXT, font=self._font(10)).grid(
+            row=0, column=1, sticky="w", padx=12, pady=(12, 0)
+        )
+
+        threshold_slider = HScaleCanvas(
+            panel, width=520, height=26, minv=5.0, maxv=20.0, step=0.5,
+            value=self.engine.threshold_db,
+            command=lambda value: threshold_value.set(f"Threshold: {value:.1f} dB"),
+            bg=PANEL, accent=ACCENT,
+        )
+        threshold_slider.grid(row=1, column=0, padx=10, sticky="w")
+        gain_slider = HScaleCanvas(
+            panel, width=520, height=26, minv=0.0, maxv=49.6, step=0.1,
+            value=self.engine.gain_db,
+            command=lambda value: gain_value.set(f"Tuner gain: {value:.1f} dB"),
+            bg=PANEL, accent=ACCENT,
+        )
+        gain_slider.grid(row=1, column=1, padx=10, sticky="w")
+
+        def load_band(_event=None):
+            band = selected_band()
+            if not band:
+                return
+            profile = self.engine.band_profiles.get(band["id"], {})
+            override_var.set(bool(profile))
+            threshold = profile.get("threshold_db", self.engine.threshold_db)
+            gain = profile.get("gain_db", self.engine.gain_db)
+            threshold_slider.set_value(threshold)
+            gain_slider.set_value(gain)
+            threshold_value.set(f"Threshold: {threshold:.1f} dB")
+            gain_value.set(f"Tuner gain: {gain:.1f} dB")
+
+        override = tk.Checkbutton(
+            panel,
+            text="Override selected band (unset = use global defaults)",
+            variable=override_var,
+            bg=PANEL,
+            fg=TEXT,
+            selectcolor=PANEL3,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            highlightthickness=0,
+            bd=0,
+            font=self._font(10),
+            anchor="w",
+        )
+        override.grid(row=2, column=0, columnspan=2, sticky="w", padx=10, pady=(4, 8))
+
+        def apply_profile():
+            band = selected_band()
+            if not band:
+                return
+            profiles = dict(self.engine.band_profiles)
+            if override_var.get():
+                profiles[band["id"]] = {
+                    "threshold_db": float(threshold_slider.value),
+                    "gain_db": float(gain_slider.value),
+                }
+            else:
+                profiles.pop(band["id"], None)
+            self.engine.set_band_profiles(profiles)
+            self.band_profiles_value = dict(self.engine.band_profiles)
+            self._save_state()
+            self._apply_status_style_safely()
+            refresh()
+            status.configure(
+                text=f"Saved {band['id']} profile; it takes effect at the next chunk boundary.",
+                fg=GREEN,
+            )
+
+        def reset_current():
+            band = selected_band()
+            if not band:
+                return
+            profiles = dict(self.engine.band_profiles)
+            profiles.pop(band["id"], None)
+            self.engine.set_band_profiles(profiles)
+            self.band_profiles_value = dict(self.engine.band_profiles)
+            self._save_state()
+            override_var.set(False)
+            refresh()
+            status.configure(text=f"{band['id']} restored to global defaults.", fg=MUTED)
+
+        def reset_all():
+            self.engine.set_band_profiles({})
+            self.band_profiles_value = {}
+            self._save_state()
+            refresh()
+            load_band()
+            status.configure(text="All bands restored to global threshold and gain defaults.", fg=MUTED)
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=(8, 2))
+        for text, callback in (
+            ("Apply", apply_profile),
+            ("Reset this band", reset_current),
+            ("Reset all", reset_all),
+            ("Close", lambda: self._close_dialog(win)),
+        ):
+            self._dialog_button(buttons, text, callback).pack(side="left", padx=(0, 8))
+        tk.Label(
+            body,
+            text="Priority channels use the Favorites profile. Other bands use global threshold and gain.",
+            bg=BG,
+            fg=MUTED,
+            font=self._font(9),
+        ).pack(anchor="w", padx=4)
+        listbox.bind("<<ListboxSelect>>", load_band)
+        refresh()
+        if bands:
+            listbox.selection_set(0)
+            load_band()
+
+    def _apply_status_style_safely(self):
+        # Profile application doesn't change a status badge, but band list and
+        # status text should not need a new full-screen redraw.
+        self._apply_band_styles()
 
     def _play_history_clip(self, item):
         if not item:
@@ -1476,7 +1690,7 @@ class HamScanGUI:
         self.snr_label.configure(text=f"SNR {snr:5.1f} dB" if snr is not None else "SNR  --")
         if state == "listening":
             lab = (st.get("label") or "").upper()
-            color = GREEN if lab == "VOICE" else AMBER if lab == "DIGITAL" else MUTED
+            color = GREEN if lab == "VOICE" else AMBER if "DIGITAL" in lab else MUTED
             self.class_label.configure(text=lab or "AUDIO", fg=color)
         elif state == "checking":
             self.class_label.configure(text="VERIFYING AUDIO", fg=AMBER)

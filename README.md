@@ -24,6 +24,10 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 
 ![HamScan detection and audio settings](docs/screenshots/detection.png)
 
+**Band profiles** — per-band threshold and tuner-gain overrides, with individual/global reset:
+
+![HamScan per-band profiles](docs/screenshots/band-profiles.png)
+
 **Scanning and checking a candidate** — spectrum display, live audio verification and persistent log:
 
 ![HamScan scanning and checking a candidate](docs/screenshots/scanning.png)
@@ -99,23 +103,34 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   scanner is checking even when the automatic voice test is not convinced.
 - **Detection / audio** opens detector and monitor settings: enable/disable
   neural VAD, adjust its independent threshold (0.2–0.8, default 0.5), compare
-  fast I/Q demodulation with `rtl_fm`, control speaker-only squelch (0–0.250
-  RMS, off by default), set auto-resume hang time (2–30 s, default 8 s), and
-  play **Test beep**. Higher VAD thresholds reject more noise false positives;
-  lower ones favor weak/brief speech. Squelch and monitor volume affect only
-  playback, never classification or WAV capture. Candidate/hit history stores
-  the backend and VAD probabilities for tuning.
+  fast I/Q demodulation with `rtl_fm`, enable genuine DSD-FME synchronization
+  and decoded audio, control speaker-only squelch (0–0.250 RMS, off by
+  default), set auto-resume hang time (2–30 s, default 8 s), and play **Test
+  beep**. Higher VAD thresholds reject more noise false positives; lower ones
+  favor weak/brief speech. Squelch and monitor volume affect only playback,
+  never classification or WAV capture. Candidate/hit history stores the backend
+  and VAD probabilities for tuning.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
-  indoor signals, raise it if you get too many candidates.
+  indoor signals, raise it if you get too many candidates. **Detection / audio
+  → Band profiles** adds per-band threshold and R820T2 gain overrides. Changes
+  are saved in `state.json` and applied on the next chunk; unspecified bands
+  use the global defaults, and priority memories use the Favorites profile.
 - **Frequency correction** (`+` / `−` ppm, saved in `state.json`): RTL-SDR
   crystal error shifts every tuned frequency, which matters most at 70 cm /
   23 cm. If a known signal (repeater, NOAA weather channel, broadcast station)
   is received consistently off-frequency, use `+`/`−` to add the correction;
   it is applied to both the spectrum capture and `rtl_fm` verification.
-- **Also stop on digital signals** checkbox (off by default). When enabled,
-  flat-spectrum constant-envelope modem audio (DMR/Fusion-like) is treated as
-  activity and stops the scan; for those you can press `S` to use SDR++ Brown's
-  DSD mode.
+- **Stop on digital** checkbox (off by default) uses the separately installed
+  **DSD-FME** decoder when available. Finite candidate probes require actual
+  frame synchronization—not just flat-spectrum modem-like audio. Auto probes
+  cover DMR, P25, D-Star, YSF and X2-TDMA; digital-shaped candidates also get
+  forced NXDN48/96, dPMR and M17 probes. On synchronization, HamScan stops,
+  identifies the mode, lets DSD-FME tune that single channel, and plays decoded
+  speech through its existing volume, squelch and recording path. If DSD-FME is
+  absent, the old audio-shape fallback remains available but supplies no
+  decoded digital voice, and Detection / audio says so explicitly. This is not
+  a trunk tracker and does not configure or bypass encryption. See the
+  [optional decoder setup and notices](docs/dsd-fme.md).
 - `Esc` stops scanning/returns to idle. `Q` or **Quit** exits.
 - **Test beep** plays a short tone through the same audio path used when a
   signal is found, so you can confirm the uConsole speaker works.
@@ -166,6 +181,7 @@ hamscan/
   engine.py         scanner state machine, rtl_fm verification, listening, spur comb
   rtlsdr.py         ctypes librtlsdr wrapper + spectrum/channel detection
   iq_demod.py       threaded polyphase analog demodulator + Popen-like stream
+  dsd_fme.py        real sync probes, decoded monitor + 8/48 kHz PCM routing
   dsp.py            fallback voice/digital/tone/noise audio classifier
   vad.py            optional Silero inference, resampling, VAD confidence
   models/           pinned Silero VAD v6.2.3 ONNX model + checksum
@@ -178,6 +194,7 @@ tests/test_engine.py  offline verification, retry + device-lifecycle checks
 tests/test_storage.py  favorites, lockouts, history + WAV quota checks
 tests/test_vad.py   resampling, VAD hysteresis + optional ONNX inference
 tests/test_iq_demod.py  analog modes, filter boundaries + pipe lifecycle
+tests/test_dsd_fme.py  sync parsing, PCM conversion + decoder lifecycle
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
 
@@ -191,16 +208,21 @@ python3 tests/test_engine.py
 python3 tests/test_storage.py
 python3 tests/test_vad.py
 python3 tests/test_iq_demod.py
+python3 tests/test_dsd_fme.py
 ```
 
 They cover voice/noise/tone classification, local-floor candidate detection,
 frequency-centroid accuracy, spur rejection, coverage of scan chunks,
 voice-window confirmation, adaptive retries, channel persistence, bounded
 recordings, VAD resampling/hysteresis, priority scheduling and JSON import,
-squelch isolation, manual-resume state, hit duration, and releasing the
-receiver when idle. `test_vad.py` also runs real inference if ONNX Runtime is
-installed. `test_iq_demod.py` confirms reference convolution boundaries,
-analog modulation, carrier suppression and the live PCM pipe lifecycle.
+squelch isolation, band-profile changes, manual-resume state, hit duration, and
+releasing the receiver when idle. `test_vad.py` also runs real inference if
+ONNX Runtime is installed. `test_iq_demod.py` confirms reference convolution
+boundaries, analog modulation, carrier suppression and the live PCM pipe
+lifecycle. `test_dsd_fme.py` checks genuine-sync parsing versus no-carrier text,
+P25 labels, DMR stereo/mono conversion and child-process cleanup. External
+DMR/YSF discriminator vectors have also been exercised through the wrapper on
+the CM4; they are not redistributed in this repository.
 
 ## Install (on the uConsole)
 
@@ -214,7 +236,9 @@ python3 -m pip install --user --break-system-packages 'onnxruntime>=1.16.1,<2'
 ```
 
 If it is unavailable, HamScan starts normally with the heuristic classifier
-and the Detection dialog explains how to enable VAD.
+and the Detection dialog explains how to enable VAD. For real digital sync and
+decoded speech, install the optional external DSD-FME/mbelib programs using
+[docs/dsd-fme.md](docs/dsd-fme.md); this is not needed for analog scanning.
 
 From this project directory:
 
@@ -226,12 +250,14 @@ Then run `hamscan` from a terminal or via rofi/desktop menu. The installer also
 adds a login autostart fix (`uconsole-audio-fix`) because the bcm2835 headphone
 card sometimes comes up with only PipeWire's `auto_null` dummy sink.
 
-Settings are saved in `~/.config/hamscan/state.json`; learned spur comb data is
-in `~/.config/hamscan/spurs.json`. Favorites and explicit permanent lockouts
-are in `favorites.json` and `lockouts.json`. Recent checks and listening hits
-are in `history.jsonl`, with optional bounded audio under `recordings/`.
-See [docs/vad-research.md](docs/vad-research.md) for the optional neural VAD
-licensing findings and intended integration path.
+Settings, including band profiles and decoder switches, are saved in
+`~/.config/hamscan/state.json`; learned spur comb data is in
+`~/.config/hamscan/spurs.json`. Favorites and explicit permanent lockouts are
+in `favorites.json` and `lockouts.json`. Recent checks and listening hits are
+in `history.jsonl`, with optional bounded audio under `recordings/`. Decoder
+logs are in `dsd-fme.log`. See [docs/vad-research.md](docs/vad-research.md) for
+the neural VAD licensing findings and [docs/dsd-fme.md](docs/dsd-fme.md) for
+external decoder setup, validation and legal notices.
 
 ## Notes / limitations
 
@@ -246,12 +272,15 @@ licensing findings and intended integration path.
   A higher threshold reduces noise-driven checks; lower it for weak signals.
 - The first board's R820T2 tuner only covers roughly 24–1766 MHz, so HF bands
   below 12m are not scanned. 12m and 10m are the HF bands included.
-- The fast demodulator covers only the analog modes HamScan uses
-  (FM/WFM/AM/USB/LSB), not digital-mode decoding. Keep `rtl_fm` selected for
-  comparison/testing or if direct demodulation is unsuitable on another host.
-- Voice detection is aimed at analog voice (FM/AM/SSB). Morse/CW is not
-  stopped on (keyed tones look like a tone), and digital modes are only stopped
-  on when the checkbox is enabled.
+- The fast demodulator covers analog FM/WFM/AM/USB/LSB audio. Digital decoding
+  is deliberately delegated to a separate confirmed-sync DSD-FME process after
+  the analog candidate probe. Keep `rtl_fm` selected for comparison/testing or
+  if direct analog demodulation is unsuitable on another host.
+- Analog voice detection and DSD-FME frame sync are independent paths. Morse/
+  CW is not stopped on (keyed tones look like a tone). Digital detection is
+  conventional-channel only, not trunk tracking; forced-mode probes need a
+  digital-like first window and enough captured signal to synchronize. Local
+  digital channels still require a clear signal and accurate PPM correction.
 - Dialogs use unmanaged full-screen overlays rather than a second i3 fullscreen
   client; this avoids Tk/X11 `BadWindow` failures when returning to HamScan.
 - Reception indoors with the whip antenna is limited; extend the antenna and
@@ -275,6 +304,9 @@ MIT-licensed; its complete notice and the ONNX Runtime notice are in
 `hamscan/models/model.json`.
 
 It uses separately installed programs/libraries at runtime — SDR++ Brown
-(GPLv3), rtl-sdr / librtlsdr, ONNX Runtime (MIT), NumPy and Tkinter — which
-remain under their own licenses; HamScan invokes SDR++ Brown and the rtl-sdr
-tools as separate processes rather than bundling their source code.
+(GPLv3), rtl-sdr / librtlsdr, ONNX Runtime (MIT), optional DSD-FME/mbelib, NumPy
+and Tkinter — which remain under their own licenses. HamScan invokes external
+programs rather than bundling their source code. DSD-FME mixes ISC-style main
+code with GPLv2 D-Star helpers; mbelib is ISC and includes a patent warning.
+No decoder or key-loader source/binaries are redistributed here. See
+[docs/dsd-fme.md](docs/dsd-fme.md) and the copied notices in [licenses/](licenses/).

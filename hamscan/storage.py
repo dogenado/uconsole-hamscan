@@ -295,18 +295,31 @@ class HistoryStore:
                 w.setsampwidth(2)
                 w.setframerate(AUDIO_SR)
                 w.writeframes(pcm)
-            self._prune_audio()
+            self._prune_audio(protect=path)
             return str(path)
         except Exception:
             return None
 
-    def _prune_audio(self):
+    def _prune_audio(self, protect=None):
         with self._lock:
             try:
-                files = sorted(self.audio_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime)
+                # st_mtime as a float can tie for clips written in one burst.
+                # Always protect the current save explicitly; its frequency-
+                # containing filename is not a chronological tie-breaker.
+                protected = Path(protect) if protect is not None else None
+                files = sorted(
+                    self.audio_dir.glob("*.wav"),
+                    key=lambda p: (p.stat().st_mtime_ns, p.name),
+                )
                 total = sum(p.stat().st_size for p in files)
                 while files and total > self.max_audio_bytes:
-                    p = files.pop(0)
+                    index = next(
+                        (i for i, candidate in enumerate(files) if candidate != protected),
+                        None,
+                    )
+                    if index is None:
+                        break
+                    p = files.pop(index)
                     size = p.stat().st_size
                     p.unlink()
                     total -= size
@@ -352,7 +365,8 @@ class HistoryStore:
         return entry
 
     def start_hit(
-        self, band, freq, mode, snr, label, wav=None, candidate=None, voice_backend="heuristic"
+        self, band, freq, mode, snr, label, wav=None, candidate=None,
+        voice_backend="heuristic", digital_protocol=None,
     ):
         entry = {
             "kind": "hit",
@@ -366,6 +380,7 @@ class HistoryStore:
             "wav": wav,
             "candidate": candidate,
             "voice_backend": str(voice_backend),
+            "digital_protocol": digital_protocol,
             "duration": 0.0,
             "ended": False,
         }

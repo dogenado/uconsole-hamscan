@@ -16,6 +16,7 @@ import numpy as np
 from audio_sink import AudioSink, ensure_audio_sink
 from bands import BAND_BY_ID, BANDS, modes_for_freq
 from dsp import classify_audio, float_to_s16_bytes, s16_to_float
+from dsd_fme import DsdFme
 from rtlsdr import RtlSdr, RtlSdrError, capture_spectrum, chunk_centers, find_candidates
 from sdrpp_launch import launch_sdrpp, sdrpp_running
 from iq_demod import IQDemodProcess
@@ -119,6 +120,9 @@ class ScannerEngine:
         self.q = event_queue
         self.dwell = float(dwell)
         self.gain_db = float(gain_db)
+        self._active_gain_db = None
+        self._demod_gain_db = self.gain_db
+        self.band_profiles = {}
         self.ppm = 0
         self.threshold_db = DEFAULT_THRESHOLD_DB
         self.auto_resume = True
@@ -151,6 +155,11 @@ class ScannerEngine:
             max_workers=1, thread_name_prefix="hamscan-vad"
         )
         self.voice = VoiceVerifier()
+        self.digital = DsdFme(
+            enabled=self.stop_on_digital,
+            log=self._log,
+            should_cancel=lambda: not self.running or not self.scanning.is_set(),
+        )
         self.history = HistoryStore()
         self.favorites = FavoritesStore()
         self.lockouts = LockoutStore()
@@ -323,6 +332,16 @@ class ScannerEngine:
     def set_stop_on_digital(self, enabled):
         with self._lock:
             self.stop_on_digital = bool(enabled)
+        self.digital.set_enabled(enabled)
+        if enabled:
+            self._log(
+                "Digital detection: DSD-FME frame sync and decoded audio"
+                if self.digital.available
+                else "DSD-FME unavailable; digital fallback is audio-shape only (no decoded audio)"
+            )
+
+    def digital_info(self):
+        return self.digital.info()
 
     def set_live_audio(self, enabled):
         with self._lock:
@@ -342,6 +361,26 @@ class ScannerEngine:
 
     def set_vad_threshold(self, threshold):
         self.voice.set_threshold(threshold)
+
+    def set_band_profiles(self, profiles):
+        """Set validated per-band overrides; unspecified entries use globals."""
+        clean = {}
+        for bid, values in (profiles or {}).items():
+            if bid not in BAND_BY_ID or not isinstance(values, dict):
+                continue
+            item = {}
+            try:
+                if values.get("threshold_db") is not None:
+                    item["threshold_db"] = max(5.0, min(20.0, float(values["threshold_db"])))
+                if values.get("gain_db") is not None:
+                    item["gain_db"] = max(0.0, min(49.6, float(values["gain_db"])))
+            except (TypeError, ValueError):
+                continue
+            if item:
+                clean[bid] = item
+        with self._lock:
+            self.band_profiles = clean
+        self._log(f"Band profiles updated: {clean or 'global defaults'}")
 
     def set_priority_enabled(self, enabled):
         with self._lock:
@@ -500,6 +539,12 @@ class ScannerEngine:
                 proc.stdout.close()
         except Exception:
             pass
+        close = getattr(proc, "close", None)
+        if close:
+            try:
+                close()
+            except Exception:
+                pass
 
     def _ensure_dev(self):
         if self._dev is None:
@@ -510,6 +555,7 @@ class ScannerEngine:
                 gain_db=self.gain_db,
                 auto_gain=False,
             )
+            self._active_gain_db = self.gain_db
 
     def _close_dev(self):
         if self._dev is not None:
@@ -518,6 +564,28 @@ class ScannerEngine:
             except Exception:
                 pass
             self._dev = None
+            self._active_gain_db = None
+
+    def _apply_band_profile(self, band):
+        """Return this band's threshold and apply chunk-safe tuner gain."""
+        bid = "favorites" if band["id"] == "priority" else band["id"]
+        profile = self.band_profiles.get(bid, {})
+        try:
+            gain = float(profile.get("gain_db", self.gain_db))
+        except (TypeError, ValueError):
+            gain = self.gain_db
+        try:
+            threshold = max(5.0, min(20.0, float(profile.get("threshold_db", self.threshold_db))))
+        except (TypeError, ValueError):
+            threshold = self.threshold_db
+        self._ensure_dev()
+        if self._dev is not None and self._active_gain_db != gain:
+            self._dev.set_gain(auto=False, gain_db=gain)
+            self._active_gain_db = gain
+        # rtl_fm opens a new receiver, so it needs this profile explicitly;
+        # the in-process path already uses the latest active tuner gain.
+        self._demod_gain_db = gain
+        return threshold
 
     def _freq_key(self, freq):
         return int(round(freq / 500.0)) * 500
@@ -667,7 +735,7 @@ class ScannerEngine:
             "-r",
             str(AUDIO_SR),
             "-g",
-            str(self.gain_db),
+            str(self._demod_gain_db),
         ]
         if self.ppm:
             cmd += ["-p", str(self.ppm)]
@@ -759,6 +827,14 @@ class ScannerEngine:
                 # not immediately abort the newly dispatched manual listener.
                 self.resume_evt.clear()
                 freq, mode = request
+                # Manual monitor has no band override; do not inherit the
+                # previously scanned band's verification gain. In rtl_fm
+                # fallback mode the SDR must stay closed until child startup.
+                if self.fast_demod:
+                    self._apply_band_profile({"id": "manual"})
+                else:
+                    self._demod_gain_db = self.gain_db
+                    self._close_dev()
                 proc = self._start_rtl_fm(freq, mode)
                 if proc is None:
                     self.scanning.clear()
@@ -794,6 +870,7 @@ class ScannerEngine:
             return
 
         narrow_pool = {}
+        planned_bands = {band["id"]: band for band, _center, _lo, _hi in plan}
         restart_loop = False
         self._pass_chunks = 0
         self._pass_checks = 0
@@ -803,7 +880,7 @@ class ScannerEngine:
             self._pass_chunks += 1
             # capture one chunk
             try:
-                self._ensure_dev()
+                threshold_for_chunk = self._apply_band_profile(band)
                 freqs, psd, _meta = capture_spectrum(self._dev, center, dwell=self.dwell)
             except RtlSdrError as exc:
                 self._handle_device_error(exc)
@@ -816,7 +893,7 @@ class ScannerEngine:
                 restart_loop = True
                 break
             cands, noise_db = find_candidates(
-                freqs, psd, lo, hi, threshold_db=self.threshold_db, max_candidates=4
+                freqs, psd, lo, hi, threshold_db=threshold_for_chunk, max_candidates=4
             )
             self._emit_scan_chunk(band, center, lo, hi, freqs, psd, noise_db, cands)
             for fc, snr, width in cands:
@@ -850,9 +927,18 @@ class ScannerEngine:
             pool_list = []
             for bid, pool in narrow_pool.items():
                 for fc, snr, width in pool.values():
-                    pool_list.append((BAND_BY_ID[bid], fc, snr, width))
+                    # Priority is a synthetic runtime band, not a static
+                    # BAND_BY_ID entry; retain its actual channel-plan object.
+                    pool_list.append((planned_bands[bid], fc, snr, width))
             if pool_list and not self.comb_checked:
-                comb = detect_comb([x[1] for x in pool_list if x[2] >= self.threshold_db + 0.5])
+                comb = detect_comb([
+                    x[1] for x in pool_list
+                    if x[2] >= float(
+                        self.band_profiles.get(
+                            "favorites" if x[0]["id"] == "priority" else x[0]["id"], {}
+                        ).get("threshold_db", self.threshold_db)
+                    ) + 0.5
+                ])
                 if comb:
                     anchor, S, tol, members = comb
                     self.comb_params = (anchor, S, tol, members)
@@ -950,7 +1036,7 @@ class ScannerEngine:
             message=f"Scanning {band['name']} band ({band['summary']}) - {fmt_freq(center)} MHz  ·  pass {self.pass_num + 1}",
         )
 
-    def _record_candidate(self, band, freq, mode, snr, label, pcm, metrics):
+    def _record_candidate(self, band, freq, mode, snr, label, pcm, metrics, **extra):
         if not self.history:
             return None
         try:
@@ -962,9 +1048,57 @@ class ScannerEngine:
                 label,
                 pcm=pcm if self.record_audio else None,
                 metrics=metrics,
+                **extra,
             )
         except Exception:
             return None
+
+    def _probe_digital(self, pcm, forced=False):
+        if not self.stop_on_digital or not self.digital.available:
+            return None
+        result = self.digital.probe(pcm, timeout=8.0)
+        if result and result.get("protocol"):
+            return result
+        if forced and self.running and self.scanning.is_set():
+            return self.digital.probe_forced(pcm, timeout=8.0)
+        return result
+
+    def _start_decoded_listening(
+        self, proc, band, freq, snr, mode, tune_hz, pcm, metrics, protocol, probe
+    ):
+        """Hand a synchronized channel from analog demodulation to DSD-FME."""
+        self._stop_proc(proc)
+        self._close_dev()
+        label = f"{protocol} digital"
+        digital_metrics = dict(metrics)
+        digital_metrics["voice_backend"] = "dsd-fme"
+        try:
+            decoded = self.digital.start_monitor(
+                tune_hz, gain_db=self._demod_gain_db, ppm=self.ppm, protocol=protocol
+            )
+            with self._lock:
+                self._current_proc = decoded
+        except Exception as exc:
+            self._log(f"DSD-FME could not start decoded monitoring: {exc}")
+            self._record_candidate(
+                band, tune_hz, mode, snr, f"{label}; decoder start failed", pcm,
+                digital_metrics, digital_backend="dsd-fme", digital_protocol=protocol
+            )
+            self._reject_freq(freq, reason="decoder start failed")
+            if self.live_audio:
+                self.audio.stop()
+            if self.scanning.is_set():
+                self._emit(state="scanning", message=f"DSD-FME start failed; continuing scan: {exc}")
+            return "failed"
+        event = self._record_candidate(
+            band, tune_hz, mode, snr, f"{label} (frame sync confirmed)", pcm,
+            digital_metrics, digital_backend="dsd-fme", digital_protocol=protocol
+        )
+        self._log(f"DSD-FME confirmed {protocol} synchronization at {fmt_freq(tune_hz)} MHz")
+        return self._listen_loop(
+            decoded, band, freq, snr, mode, tune_hz, label, digital_metrics,
+            history_event=event, digital_protocol=protocol,
+        )
 
     def _verify_and_listen(self, band, freq, snr, width):
         modes = self._modes_for_candidate(band, freq, width)
@@ -1013,12 +1147,19 @@ class ScannerEngine:
             last_label = label
             history_pcm = audio
             history_metrics = metrics
+            digital_probe = self._probe_digital(audio)
+            if digital_probe and digital_probe.get("protocol"):
+                return self._start_decoded_listening(
+                    proc, band, freq, snr, mode, tune_hz, audio, metrics,
+                    digital_probe["protocol"], digital_probe,
+                )
             accepts_first = label == "voice" or (label == "digital" and self.stop_on_digital)
             if accepts_first:
                 # A single burst/noise transient can look voice-like for one
                 # 1.2 s window. Confirm on another window, and also classify
                 # both windows together so a natural speech pause does not
-                # discard a real signal.
+                # discard a real signal. Digital-looking audio gets a longer
+                # auto probe and forced probes for modes outside auto-detect.
                 self._emit(message=f"Confirming {fmt_freq(freq)} MHz ({mode.upper()})...")
                 confirm_raw = self._read_audio(proc, VERIFY_SECONDS, play=self.live_audio)
                 if not self.running or not self.scanning.is_set() or getattr(self, "_manual_request", None):
@@ -1027,46 +1168,47 @@ class ScannerEngine:
                 if len(confirm_raw) >= int(AUDIO_SR * 2 * VERIFY_SECONDS * 0.7):
                     confirm_x = s16_to_float(confirm_raw)
                     confirm_label, confirm_metrics = self._classify(confirm_x)
-                    accepts_confirm = confirm_label == "voice" or (
-                        confirm_label == "digital" and self.stop_on_digital
-                    )
                     combined_label, combined_metrics = self._classify(
                         np.concatenate([x, confirm_x])
                     )
-                    accepts_combined = combined_label == "voice" or (
-                        combined_label == "digital" and self.stop_on_digital
-                    )
                     history_pcm = audio + confirm_raw
-                    history_metrics = (
-                        confirm_metrics if accepts_confirm else combined_metrics
+                    if label == "digital" and self.digital.available:
+                        digital_probe = self._probe_digital(history_pcm, forced=True)
+                        if digital_probe and digital_probe.get("protocol"):
+                            return self._start_decoded_listening(
+                                proc, band, freq, snr, mode, tune_hz, history_pcm,
+                                combined_metrics, digital_probe["protocol"], digital_probe,
+                            )
+                    # DSD-FME is authoritative for digital when installed.
+                    # Without it, retain the pre-existing shape-only fallback.
+                    heuristic_digital_ok = not self.digital.available
+                    accepts_confirm = confirm_label == "voice" or (
+                        confirm_label == "digital" and self.stop_on_digital and heuristic_digital_ok
                     )
+                    accepts_combined = combined_label == "voice" or (
+                        combined_label == "digital" and self.stop_on_digital and heuristic_digital_ok
+                    )
+                    history_metrics = confirm_metrics if accepts_confirm else combined_metrics
                     if accepts_confirm or accepts_combined:
-                        use_metrics = history_metrics
                         event = self._record_candidate(
-                            band,
-                            tune_hz,
-                            mode,
-                            snr,
-                            f"{label} (confirmed)",
-                            history_pcm,
-                            history_metrics,
+                            band, tune_hz, mode, snr, f"{label} (confirmed)",
+                            history_pcm, history_metrics,
                         )
                         return self._listen_loop(
-                            proc,
-                            band,
-                            freq,
-                            snr,
-                            mode,
-                            tune_hz,
-                            label,
-                            use_metrics,
-                            history_event=event,
+                            proc, band, freq, snr, mode, tune_hz, label,
+                            history_metrics, history_event=event,
                         )
-                    last_label = f"{label} not confirmed ({confirm_label}/{combined_label})"
+                    if label == "digital" and self.digital.available:
+                        last_label = "digital-like audio; no decoder frame sync"
+                    else:
+                        last_label = f"{label} not confirmed ({confirm_label}/{combined_label})"
                 else:
                     last_label = f"{label} not confirmed (short audio)"
+            extra = {}
+            if self.stop_on_digital:
+                extra["digital_backend"] = "dsd-fme" if self.digital.available else "heuristic-fallback"
             self._record_candidate(
-                band, tune_hz, mode, snr, last_label, history_pcm, history_metrics
+                band, tune_hz, mode, snr, last_label, history_pcm, history_metrics, **extra
             )
             self._stop_proc(proc)
         if self.live_audio:
@@ -1079,10 +1221,7 @@ class ScannerEngine:
         )
         if self.scanning.is_set():
             self._emit(
-                state="scanning",
-                label=None,
-                snr=None,
-                mode=None,
+                state="scanning", label=None, snr=None, mode=None,
                 message=f"Scanning {band['name']} band...",
             )
         return "failed"
@@ -1099,6 +1238,7 @@ class ScannerEngine:
         metrics,
         history_event=None,
         manual=False,
+        digital_protocol=None,
     ):
         hit_started = time.time()
         hit_entry = None
@@ -1114,7 +1254,10 @@ class ScannerEngine:
                 label,
                 wav=wav_path,
                 candidate=history_event.get("id"),
-                voice_backend=history_event.get("voice_backend", self.voice.backend()),
+                voice_backend=history_event.get(
+                    "voice_backend", "dsd-fme" if digital_protocol else self.voice.backend()
+                ),
+                digital_protocol=digital_protocol,
             )
             if self.record_audio:
                 clip_writer = ClipWriter(wav_path)
@@ -1137,7 +1280,10 @@ class ScannerEngine:
             label=label,
             level=min(1.0, metrics.get("rms_raw", 0.0) * 4.0),
             voice_age=0.0,
-            message=f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]",
+            message=(
+                f"LISTENING: {fmt_freq(tune_hz)} MHz [{digital_protocol}] · DSD-FME decoded audio"
+                if digital_protocol else f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]"
+            ),
         )
         cur_label = label
         cur_metrics = metrics
@@ -1169,9 +1315,23 @@ class ScannerEngine:
             if delta:
                 tune_hz += delta
                 self._stop_proc(proc)
-                proc = self._start_rtl_fm(tune_hz, mode)
+                if digital_protocol:
+                    self._close_dev()
+                    try:
+                        proc = self.digital.start_monitor(
+                            tune_hz, gain_db=self._demod_gain_db, ppm=self.ppm,
+                            protocol=digital_protocol,
+                        )
+                        with self._lock:
+                            self._current_proc = proc
+                    except Exception as exc:
+                        self._log(f"DSD-FME failed to restart after retune: {exc}")
+                        result = "error"
+                        break
+                else:
+                    proc = self._start_rtl_fm(tune_hz, mode)
                 if proc is None:
-                    self._log("rtl_fm failed to restart after retune.")
+                    self._log("Demodulator failed to restart after retune.")
                     result = "error"
                     break
                 fd = proc.stdout.fileno()
@@ -1192,7 +1352,7 @@ class ScannerEngine:
                 except OSError:
                     data = b""
                 if not data:
-                    self._log("rtl_fm stopped unexpectedly.")
+                    self._log(("DSD-FME" if digital_protocol else "rtl_fm") + " stopped unexpectedly.")
                     result = "error"
                     break
                 pending += data
@@ -1215,8 +1375,11 @@ class ScannerEngine:
             if classify_future is not None and classify_future.done():
                 now = time.time()
                 try:
-                    cur_label, cur_metrics = classify_future.result()
-                    if cur_label == "voice" or (cur_label == "digital" and self.stop_on_digital):
+                    detected_label, cur_metrics = classify_future.result()
+                    cur_label = f"{digital_protocol} digital" if digital_protocol else detected_label
+                    if detected_label == "voice" or (
+                        detected_label == "digital" and self.stop_on_digital and not digital_protocol
+                    ):
                         last_voice = now
                 except Exception as exc:
                     self._log(f"Background voice classification failed: {exc}")
@@ -1229,9 +1392,20 @@ class ScannerEngine:
                     if len(buf) > max_samples:
                         buf = buf[-max_samples:]
                     classify_future = self._executor.submit(self._classify, buf)
+                if digital_protocol:
+                    snapshot = proc.snapshot()
+                    digital_protocol = snapshot.get("protocol") or digital_protocol
+                    cur_label = f"{digital_protocol} digital"
+                    if snapshot.get("active"):
+                        # Synchronized data/idle frames are still channel
+                        # activity; decoded speech is not required to stay.
+                        last_voice = now
                 voice_age = now - last_voice
                 if (not manual) and self.auto_resume and voice_age > self.auto_resume_secs:
-                    self._log(f"No voice for {self.auto_resume_secs:.0f}s - resuming scan.")
+                    self._log(
+                        f"No {'digital sync' if digital_protocol else 'voice'} for "
+                        f"{self.auto_resume_secs:.0f}s - resuming scan."
+                    )
                     result = "auto"
                     break
             if now - last_emit >= 0.15:
@@ -1241,9 +1415,12 @@ class ScannerEngine:
                     level=min(1.0, max(0.0, last_level * 4.0)),
                     label=cur_label,
                     voice_age=round(voice_age, 1),
-                    message=f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]",
+                    message=(
+                        f"LISTENING: {fmt_freq(tune_hz)} MHz [{digital_protocol}] · DSD-FME decoded audio"
+                        if digital_protocol else f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]"
+                    ),
                 )
-        if getattr(proc, "error", None):
+        if getattr(proc, "error", None) and not digital_protocol:
             self._log(
                 f"Direct demodulation failed during listening ({proc.error}); "
                 "subsequent candidates will use rtl_fm."

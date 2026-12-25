@@ -31,6 +31,21 @@ def fake_engine(readings):
     e.live_audio = False
     e.fast_demod = False
     e.stop_on_digital = False
+
+    class OfflineDecoder:
+        available = False
+        enabled = False
+
+        def set_enabled(self, enabled):
+            self.enabled = enabled
+
+    e.digital = OfflineDecoder()
+    e.gain_db = 19.7
+    e.ppm = 0
+    e.threshold_db = 8.0
+    e._active_gain_db = 19.7
+    e._demod_gain_db = 19.7
+    e.band_profiles = {}
     e._pass_checks = 0
     e._dev = None
     e._sdrpp_proc = None
@@ -58,7 +73,8 @@ def fake_classifier(x, _sr=48000):
     # represents voice; other markers (and mixed-window samples) are noise.
     constant = len(x) > 0 and np.ptp(x) < 1e-8
     is_voice = constant and abs(float(x[0]) - 1000.0 / 32768.0) < 1e-6
-    label = "voice" if is_voice else "noise"
+    is_digital = constant and abs(float(x[0]) - 3000.0 / 32768.0) < 1e-6
+    label = "voice" if is_voice else "digital" if is_digital else "noise"
     return label, {"rms_raw": 0.1}
 
 
@@ -84,6 +100,71 @@ def main():
         result = e._verify_and_listen(BAND_BY_ID["weather"], 162_400_000.0, 12.0, 12_500)
         assert result == "listened", f"confirmed voice was rejected: {result}"
         assert len(listened) == 1, "listening loop not entered exactly once"
+
+        # A real decoder sync wins on the first window; digital-looking audio
+        # is insufficient when a decoder is installed but reports no sync.
+        class Decoder:
+            available = True
+
+            def __init__(self, protocol=None):
+                self.protocol = protocol
+                self.probes = 0
+
+            def probe(self, pcm, timeout=8.0, decoder_args=None):
+                self.probes += 1
+                return {"protocol": self.protocol, "backend": "dsd-fme"}
+
+            def probe_forced(self, pcm, timeout=8.0):
+                self.probes += 1
+                return {"protocol": self.protocol, "backend": "dsd-fme"} if self.protocol else None
+
+        e = fake_engine([audio(3000)])
+        e.stop_on_digital = True
+        e.digital = Decoder("DMR")
+        decoded = []
+        e._start_decoded_listening = lambda *args, **kw: decoded.append(args) or "decoded"
+        result = e._verify_and_listen(BAND_BY_ID["70cm"], 446_000_000.0, 15.0, 12_500)
+        assert result == "decoded" and len(decoded) == 1
+        assert decoded[0][-2] == "DMR"
+
+        class HandoffDecoder:
+            def __init__(self):
+                self.calls = []
+                self.monitor = object()
+
+            def start_monitor(self, freq, gain_db, ppm, protocol):
+                self.calls.append((freq, gain_db, ppm, protocol))
+                return self.monitor
+
+        e = fake_engine([])
+        e.digital = HandoffDecoder()
+        listened = []
+        e._listen_loop = lambda *args, **kw: listened.append((args, kw)) or "decoded"
+        result = e._start_decoded_listening(
+            object(), BAND_BY_ID["70cm"], 446_000_000.0, 15.0, "fm",
+            446_000_000.0, audio(3000), {"rms_raw": 0.1}, "DMR", {},
+        )
+        assert result == "decoded"
+        assert e.digital.calls == [(446_000_000.0, 19.7, 0, "DMR")]
+        assert e._current_proc is e.digital.monitor
+        args, kwargs = listened[0]
+        assert args[0] is e.digital.monitor and kwargs["digital_protocol"] == "DMR"
+
+        e = fake_engine([audio(3000), audio(3000)])
+        e.stop_on_digital = True
+        e.digital = Decoder()
+        listened = []
+        e._listen_loop = lambda *args, **kw: listened.append(args) or "listened"
+        result = e._verify_and_listen(BAND_BY_ID["70cm"], 446_000_000.0, 15.0, 12_500)
+        assert result == "failed" and not listened, "shape-only audio bypassed decoder sync"
+
+        # Without an installed decoder the original explicit fallback remains.
+        e = fake_engine([audio(3000), audio(3000)])
+        e.stop_on_digital = True
+        listened = []
+        e._listen_loop = lambda *args, **kw: listened.append(args) or "listened"
+        result = e._verify_and_listen(BAND_BY_ID["70cm"], 446_000_000.0, 15.0, 12_500)
+        assert result == "listened" and len(listened) == 1
 
         # Idle must not retain exclusive ownership of the RTL-SDR device.
         class FakeDevice:
@@ -179,6 +260,31 @@ def main():
         e._listen_loop = check_manual
         e._run_once()
         assert observed == [(True, False)], observed
+
+        class GainDevice:
+            def __init__(self):
+                self.gain = None
+                self.calls = 0
+
+            def set_gain(self, auto=False, gain_db=19.7):
+                self.calls += 1
+                self.gain = gain_db
+
+        e = fake_engine([])
+        dev = GainDevice()
+        e._dev = dev
+        e.set_band_profiles({"6m": {"threshold_db": 12.0, "gain_db": 25.4}, "bad": {"threshold_db": 1.0}})
+        assert e.band_profiles == {"6m": {"threshold_db": 12.0, "gain_db": 25.4}}
+        assert e._apply_band_profile(BAND_BY_ID["6m"]) == 12.0
+        assert dev.gain == 25.4 and e._demod_gain_db == 25.4
+        e._apply_band_profile(BAND_BY_ID["6m"])
+        assert dev.calls == 1, "gain must be applied once per changed band, not per chunk"
+
+        e.set_band_profiles({"favorites": {"threshold_db": 14.0, "gain_db": 21.0}})
+        priority = dict(BAND_BY_ID["favorites"])
+        priority["id"] = "priority"
+        assert e._apply_band_profile(priority) == 14.0
+        assert dev.gain == 21.0 and e._demod_gain_db == 21.0
     finally:
         engine_module.classify_audio = original
 

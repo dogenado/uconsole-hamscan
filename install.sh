@@ -47,4 +47,9 @@ else
     echo "Voice detection: heuristic fallback."
     echo "Enable neural VAD: python3 -m pip install --user --break-system-packages 'onnxruntime>=1.16.1,<2'"
 fi
+if command -v dsd-fme >/dev/null 2>&1; then
+    echo "Digital detection: DSD-FME sync and decoded voice are ready (enable Stop on digital)."
+else
+    echo "Digital detection: optional DSD-FME not found; analog scanning is unaffected."
+fi
 echo "Run it from the desktop/rofi as 'hamscan' or type: hamscan"
