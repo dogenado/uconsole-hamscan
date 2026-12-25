@@ -13,6 +13,7 @@ import wave
 from pathlib import Path
 
 from bands import BAND_BY_ID
+from regions import known_preset_signatures, regional_favorites
 
 AUDIO_SR = 48000
 DEFAULT_AUDIO_QUOTA = 64 * 1024 * 1024  # 64 MiB
@@ -69,13 +70,57 @@ class JsonStore:
                 pass
 
 
+def import_chirp_csv(path):
+    """Read receive frequencies and optional tone metadata from CHIRP CSV."""
+    import csv
+
+    rows = []
+    with Path(path).expanduser().open(newline="") as f:
+        for raw in csv.DictReader(f):
+            item = {str(key).strip().lower(): str(value or "").strip() for key, value in raw.items()}
+            try:
+                freq = float(item.get("frequency", "")) * 1_000_000.0
+            except ValueError:
+                continue
+            name = item.get("name") or f"Channel {item.get('location', '')}".strip()
+            source_mode = item.get("mode", "fm").lower()
+            mode = {
+                "nfm": "fm", "fm": "fm", "wfm": "wfm", "am": "am",
+                "usb": "usb", "lsb": "lsb", "dv": "fm", "dn": "fm",
+            }.get(source_mode, "fm")
+            entry = {"name": name, "freq": freq, "mode": mode}
+            tone_mode = item.get("tone", "").lower()
+            if tone_mode in ("tone", "tsql") and item.get("rtonefreq"):
+                try:
+                    frequency = float(item["rtonefreq"])
+                    if frequency in (67.0, 69.3) or 67.0 <= frequency <= 254.1:
+                        entry["tone"] = {
+                            "kind": "ctcss", "frequency": frequency,
+                            "summary": f"CTCSS {frequency:.1f} Hz", "source": "chirp",
+                        }
+                except ValueError:
+                    pass
+            elif "dtcs" in tone_mode or tone_mode == "dcs":
+                code = item.get("dtcscode", "")
+                if len(code) == 3 and all(digit in "01234567" for digit in code):
+                    polarity = (item.get("dtcspolarity", "N") or "N")[0].upper()
+                    if polarity not in ("N", "I"):
+                        polarity = "N"
+                    entry["tone"] = {
+                        "kind": "dcs", "code": code, "polarity": polarity,
+                        "summary": f"DCS {code}{polarity}", "source": "chirp",
+                    }
+            rows.append(entry)
+    return rows
+
+
 class FavoritesStore(JsonStore):
     def __init__(self, root=None):
         super().__init__("favorites.json", root)
         if self.path.exists():
             self.entries = self._normalize(self._read([]))
         else:
-            self.entries = self._normalize(DEFAULT_FAVORITES)
+            self.entries = self._normalize(regional_favorites())
             self._write(self.entries)
         self.apply_to_band()
 
@@ -89,14 +134,16 @@ class FavoritesStore(JsonStore):
                 name = str(item.get("name") or f"{freq / 1e6:.6f} MHz")[:60]
                 if not (24_000_000 <= freq <= 1_766_000_000) or mode not in MODES:
                     continue
-                out.append(
-                    {
-                        "name": name,
-                        "freq": freq,
-                        "mode": mode,
-                        "priority": bool(item.get("priority", False)),
-                    }
-                )
+                normalized = {
+                    "name": name,
+                    "freq": freq,
+                    "mode": mode,
+                    "priority": bool(item.get("priority", False)),
+                    "preset_region": str(item.get("preset_region") or ""),
+                }
+                if isinstance(item.get("tone"), dict) and item["tone"].get("kind") in ("ctcss", "dcs"):
+                    normalized["tone"] = dict(item["tone"])
+                out.append(normalized)
             except Exception:
                 continue
         out.sort(key=lambda e: e["freq"])
@@ -109,9 +156,37 @@ class FavoritesStore(JsonStore):
         return self.entries
 
     def restore_defaults(self):
-        return self.replace_all(DEFAULT_FAVORITES)
+        return self.replace_all(regional_favorites())
 
-    def add(self, name, freq, mode="fm"):
+    def install_region_presets(self, region_id):
+        """Retire managed regional presets but retain all custom memories.
+
+        Legacy HamScan favorites had no preset marker. Recognize the shipped
+        name/frequency/mode triplets once so upgrading does not duplicate them.
+        """
+        managed = [entry for entry in self.entries if entry.get("preset_region")]
+        if managed and all(entry["preset_region"] == region_id for entry in managed):
+            return self.entries
+        known = known_preset_signatures()
+        previous = {}
+        for entry in self.entries:
+            signature = (entry["name"], int(entry["freq"]), entry["mode"])
+            if entry.get("preset_region") or signature in known:
+                previous[signature] = bool(entry.get("priority"))
+        custom = []
+        for entry in self.entries:
+            signature = (entry["name"], int(entry["freq"]), entry["mode"])
+            if entry.get("preset_region") or signature in known:
+                continue
+            custom.append(entry)
+        presets = regional_favorites(region_id)
+        for entry in presets:
+            signature = (entry["name"], int(entry["freq"]), entry["mode"])
+            if signature in previous:
+                entry["priority"] = previous[signature]
+        return self.replace_all(custom + presets)
+
+    def add(self, name, freq, mode="fm", tone=None):
         freq = int(round(float(freq)))
         mode = str(mode).lower()
         if mode not in MODES:
@@ -124,6 +199,10 @@ class FavoritesStore(JsonStore):
             "mode": mode,
             "priority": bool(previous.get("priority", False)) if previous else False,
         }
+        if tone is None and previous:
+            tone = previous.get("tone")
+        if isinstance(tone, dict) and tone.get("kind") in ("ctcss", "dcs"):
+            entry["tone"] = dict(tone)
         self._normalize([entry])  # validate before changing the list
         entries = [e for e in self.entries if abs(e["freq"] - freq) > 250]
         entries.append(entry)
@@ -148,7 +227,10 @@ class FavoritesStore(JsonStore):
 
     def import_merge(self, path):
         path = Path(path).expanduser()
-        data = json.loads(path.read_text())
+        if path.suffix.lower() == ".csv":
+            data = import_chirp_csv(path)
+        else:
+            data = json.loads(path.read_text())
         if isinstance(data, dict):
             data = data.get("channels", [])
         if not isinstance(data, list):
@@ -366,7 +448,7 @@ class HistoryStore:
 
     def start_hit(
         self, band, freq, mode, snr, label, wav=None, candidate=None,
-        voice_backend="heuristic", digital_protocol=None,
+        voice_backend="heuristic", digital_protocol=None, tone=None, metadata=None,
     ):
         entry = {
             "kind": "hit",
@@ -381,11 +463,20 @@ class HistoryStore:
             "candidate": candidate,
             "voice_backend": str(voice_backend),
             "digital_protocol": digital_protocol,
+            "tone": tone,
+            "metadata": metadata or {},
             "duration": 0.0,
             "ended": False,
         }
         self._append(entry)
         return entry
+
+    def update_hit_metadata(self, hit_id, metadata):
+        if hit_id and metadata:
+            self._append({
+                "kind": "hit_meta", "id": self._new_id("M"), "hit_id": hit_id,
+                "ts": time.time(), "metadata": dict(metadata),
+            })
 
     def end_hit(self, hit_id, duration):
         if hit_id:
@@ -398,6 +489,79 @@ class HistoryStore:
                     "duration": max(0.0, float(duration)),
                 }
             )
+
+    def activity_summary(self, max_events=25000):
+        """Aggregate actual monitored hits, not rejected candidate checks."""
+        events = []
+        try:
+            with self.path.open(errors="ignore") as f:
+                for line in f:
+                    try:
+                        item = json.loads(line)
+                        if isinstance(item, dict):
+                            events.append(item)
+                            if len(events) > int(max_events):
+                                events.pop(0)
+                    except Exception:
+                        continue
+        except Exception:
+            return []
+        rows = {}
+        hit_keys = {}
+        ended = set()
+        for event in events:
+            kind = event.get("kind")
+            if kind == "hit":
+                freq = float(event.get("freq", 0.0))
+                key = int(round(freq / 500.0)) * 500
+                hit_keys[event.get("id")] = key
+                row = rows.setdefault(key, {
+                    "freq": freq, "band": event.get("band"),
+                    "mode": event.get("mode") or "fm", "hit_count": 0,
+                    "activity_seconds": 0.0, "last_heard": 0.0,
+                })
+                row["hit_count"] += 1
+                row["last_heard"] = max(row["last_heard"], float(event.get("ts", 0.0)))
+                row["band"] = event.get("band") or row["band"]
+                row["mode"] = event.get("mode") or row["mode"]
+                row["tone"] = event.get("tone") or row.get("tone")
+                row["metadata"] = dict(row.get("metadata") or {})
+                row["metadata"].update(event.get("metadata") or {})
+                row["digital_protocol"] = event.get("digital_protocol") or row.get("digital_protocol")
+            elif kind == "hit_meta":
+                key = hit_keys.get(event.get("hit_id"))
+                if key in rows:
+                    metadata = rows[key].setdefault("metadata", {})
+                    metadata.update(event.get("metadata") or {})
+            elif kind == "hit_end":
+                hit_id = event.get("hit_id")
+                key = hit_keys.get(hit_id)
+                if key in rows and hit_id not in ended:
+                    rows[key]["activity_seconds"] += max(0.0, float(event.get("duration", 0.0)))
+                    ended.add(hit_id)
+        return sorted(rows.values(), key=lambda row: row["last_heard"], reverse=True)
+
+    def export_activity_csv(self, path):
+        import csv
+
+        path = Path(path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = self.activity_summary()
+        with path.open("w", newline="") as f:
+            writer = csv.writer(f)
+            writer.writerow([
+                "frequency_hz", "band", "mode", "hit_count", "activity_seconds",
+                "last_heard_unix", "digital_protocol", "tone_or_code", "digital_metadata",
+            ])
+            for row in rows:
+                writer.writerow([
+                    int(round(row["freq"])), row.get("band") or "", row.get("mode") or "",
+                    row["hit_count"], round(row["activity_seconds"], 3),
+                    round(row["last_heard"], 3), row.get("digital_protocol") or "",
+                    json.dumps(row.get("tone") or {}, separators=(",", ":")),
+                    json.dumps(row.get("metadata") or {}, separators=(",", ":")),
+                ])
+        return path, len(rows)
 
     def list_history(self, limit=200):
         events = []
@@ -420,6 +584,11 @@ class HistoryStore:
                 if hit is not None:
                     hit["duration"] = float(entry.get("duration", 0.0))
                     hit["ended"] = True
+            elif entry.get("kind") == "hit_meta":
+                hit = by_id.get(entry.get("hit_id"))
+                merged = hit.setdefault("metadata", {}) if hit is not None else None
+                if merged is not None:
+                    merged.update(entry.get("metadata") or {})
             else:
                 result.append(entry)
         return result[-int(limit) :]

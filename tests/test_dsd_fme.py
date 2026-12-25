@@ -13,7 +13,9 @@ from dsd_fme import (  # noqa: E402
     DsdFme,
     DsdMonitor,
     decoded_to_48k_mono,
+    digital_metadata_summary,
     normalize_protocol,
+    parse_metadata_line,
     parse_sync_log,
     sync_is_inactive,
 )
@@ -32,6 +34,18 @@ def main():
     assert sync_is_inactive("Sync: -DMR")
     assert not sync_is_inactive("Sync: +DMR")
     assert normalize_protocol("P25p2") == "P25 Phase 2"
+
+    metadata = parse_metadata_line("Sync: +DMR slot1 [SLOT2] | Color Code=04 | VC2")
+    assert metadata == {"color_code": 4, "slot": 2}
+    call = "\x1b[32m SLOT 2 TGT=19535 SRC=2222223 Group Call \x1b[0m"
+    metadata = parse_metadata_line(call)
+    assert metadata == {"slot": 2, "talkgroup": 19535, "source_id": 2222223}
+    assert digital_metadata_summary(metadata) == "TS2 · TG19535 · SRC2222223"
+    assert parse_metadata_line("WACN: BEE00; NAC: 295; NAC: 295")["nac"] == "295"
+    assert parse_metadata_line("Sync: NXDN48 RDCH Voice RAN 01")["ran"] == 1
+    dstar = parse_metadata_line("MYCALL: F1ZIL /C URCALL: CQCQCQ")
+    assert dstar["mycall"] == "F1ZIL /C"
+    assert digital_metadata_summary(dstar) == "MYF1ZIL /C · URCQCQCQ"
 
     mono = np.array([-32768, -100, 0, 32767], dtype="<i2")
     raw = mono.tobytes()

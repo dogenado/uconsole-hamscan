@@ -13,9 +13,12 @@ from tkinter import font as tkfont
 import numpy as np
 
 from audio_sink import AudioSink
-from bands import BANDS
+from bands import BAND_BY_ID, BANDS, modes_for_freq
 from engine import DEFAULT_THRESHOLD_DB, ScannerEngine, fmt_freq
+from dsd_fme import digital_metadata_summary
+from regions import REGIONS, apply_region, region_info
 from storage import MODES
+from tones import tone_summary
 
 BG = "#080c11"
 PANEL = "#111821"
@@ -114,8 +117,13 @@ class HamScanGUI:
         }
         self.level_history = deque(maxlen=90)
         self._load_state()
+        apply_region(self.region_value)
+        self.visible_bands = [b for b in BANDS if not b.get("hidden")]
+        visible_ids = {b["id"] for b in self.visible_bands}
+        self.band_enabled.intersection_update(visible_ids)
 
         self.engine = ScannerEngine(self.q)
+        self.engine.install_region_presets(self.region_value)
         self.engine.set_bands(self.band_enabled)
         self.engine.set_threshold(self.threshold_value)
         self.engine.set_auto_resume(self.auto_resume_value, self.auto_resume_secs)
@@ -126,6 +134,7 @@ class HamScanGUI:
         self.engine.set_vad_threshold(self.vad_threshold_value)
         self.engine.set_fast_demod(self.fast_demod_value)
         self.engine.set_priority_enabled(self.priority_enabled_value)
+        self.engine.set_priority_interval(self.priority_interval_value)
         self.engine.set_squelch(self.squelch_value)
         self.engine.set_band_profiles(self.band_profiles_value)
         self.engine.set_ppm(self.ppm_value)
@@ -160,8 +169,10 @@ class HamScanGUI:
         self.vad_threshold_value = 0.5
         self.fast_demod_value = True
         self.priority_enabled_value = True
+        self.priority_interval_value = 10
         self.squelch_value = 0.0
         self.band_profiles_value = {}
+        self.region_value = "us_ca"
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -181,9 +192,12 @@ class HamScanGUI:
                 self.vad_threshold_value = float(data.get("vad_threshold", self.vad_threshold_value))
                 self.fast_demod_value = bool(data.get("fast_demod", self.fast_demod_value))
                 self.priority_enabled_value = bool(data.get("priority_enabled", self.priority_enabled_value))
+                self.priority_interval_value = int(data.get("priority_interval", self.priority_interval_value))
                 self.squelch_value = float(data.get("squelch", self.squelch_value))
                 profiles = data.get("band_profiles", self.band_profiles_value)
                 self.band_profiles_value = profiles if isinstance(profiles, dict) else {}
+                region = str(data.get("region", self.region_value))
+                self.region_value = region if region in REGIONS else "us_ca"
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
@@ -193,6 +207,7 @@ class HamScanGUI:
         self.vad_threshold_value = max(0.2, min(0.8, self.vad_threshold_value))
         self.auto_resume_secs = max(2.0, min(30.0, self.auto_resume_secs))
         self.squelch_value = max(0.0, min(0.25, self.squelch_value))
+        self.priority_interval_value = max(2, min(40, self.priority_interval_value))
         self.volume_percent = max(0, min(100, self.volume_percent))
 
     def _save_state(self):
@@ -210,8 +225,10 @@ class HamScanGUI:
                 "vad_threshold": self.vad_threshold_value,
                 "fast_demod": self.fast_demod_value,
                 "priority_enabled": self.priority_enabled_value,
+                "priority_interval": self.priority_interval_value,
                 "squelch": self.squelch_value,
                 "band_profiles": self.band_profiles_value,
+                "region": self.region_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -299,31 +316,10 @@ class HamScanGUI:
         tk.Label(hdr, text="BANDS & SERVICES", bg=PANEL, fg=TEXT, font=f_med, anchor="w").pack(side="left")
         tk.Label(hdr, text="click to toggle", bg=PANEL, fg=DIM, font=f_small).pack(side="right")
 
-        bands_frame = tk.Frame(left, bg=PANEL)
-        bands_frame.pack(fill="x", padx=10, pady=(0, 2))
-        self.band_buttons = {}
-        for b in self.visible_bands:
-            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=27)
-            row.pack(fill="x", pady=1)
-            row.pack_propagate(False)
-            btn = tk.Button(
-                row,
-                text=self._band_text(b, b["id"] in self.band_enabled),
-                anchor="w",
-                bg=PANEL2,
-                fg=TEXT,
-                activebackground=PANEL3,
-                activeforeground=TEXT,
-                font=f_band,
-                relief="flat",
-                bd=0,
-                padx=8,
-                pady=0,
-                cursor="hand2",
-                command=lambda bid=b["id"]: self._toggle_band(bid),
-            )
-            btn.pack(fill="both", expand=True)
-            self.band_buttons[b["id"]] = btn
+        self.bands_frame = tk.Frame(left, bg=PANEL)
+        self.bands_frame.pack(fill="x", padx=10, pady=(0, 2))
+        self.band_font = f_band
+        self._build_band_buttons()
 
         quick = tk.Frame(left, bg=PANEL)
         quick.pack(fill="x", padx=10, pady=(2, 4))
@@ -523,6 +519,7 @@ class HamScanGUI:
         self.spectrum_canvas = tk.Canvas(spec_wrap, bg="#05090d", highlightthickness=0, height=300)
         self.spectrum_canvas.pack(fill="both", expand=True)
         self.spectrum_canvas.bind("<Configure>", lambda e: self._draw_spectrum())
+        self.spectrum_canvas.bind("<Button-1>", self._on_spectrum_click)
 
         # log panel
         log_wrap = tk.Frame(right, bg=PANEL, height=112, highlightthickness=1, highlightbackground=BORDER)
@@ -573,6 +570,28 @@ class HamScanGUI:
         )
         self.vol_scale.pack(anchor="e")
 
+    def _build_band_buttons(self):
+        for child in self.bands_frame.winfo_children():
+            child.destroy()
+        self.band_buttons = {}
+        for band in self.visible_bands:
+            row = tk.Frame(
+                self.bands_frame, bg=PANEL2, highlightthickness=1,
+                highlightbackground=BORDER, height=27,
+            )
+            row.pack(fill="x", pady=1)
+            row.pack_propagate(False)
+            btn = tk.Button(
+                row,
+                text=self._band_text(band, band["id"] in self.band_enabled),
+                anchor="w", bg=PANEL2, fg=TEXT,
+                activebackground=PANEL3, activeforeground=TEXT,
+                font=self.band_font, relief="flat", bd=0, padx=8, pady=0,
+                cursor="hand2", command=lambda bid=band["id"]: self._toggle_band(bid),
+            )
+            btn.pack(fill="both", expand=True)
+            self.band_buttons[band["id"]] = btn
+
     def _band_text(self, band, enabled):
         mark = "●" if enabled else "○"
         start = band["start"] / 1e6
@@ -588,15 +607,12 @@ class HamScanGUI:
         if band["id"] == "weather":
             rng = "162.400–162.550"
         elif band["id"] == "emergency":
-            rng = "5 ch"
+            rng = f"{len(band.get('channels', []))} ch"
         elif band["id"] == "favorites":
             rng = f"{len(band.get('channels', []))} ch"
         summary = {
             "70cm": "FM / SSB / dig",
-            "33cm": "FM / digital (US)",
             "23cm": "FM / SSB / dig",
-            "weather": "NOAA WX (US)",
-            "emergency": "CB9/Air/Sea/GMRS",
             "favorites": "saved channels",
         }.get(band["id"], band["summary"])
         return f"{mark}  {band['name']:<7} {rng:>15}  {summary}"
@@ -824,9 +840,12 @@ class HamScanGUI:
             entries = list(self.engine.favorites.entries)
             listbox.delete(0, "end")
             for item in entries:
+                tone = tone_summary(item.get("tone"))
                 listbox.insert(
                     "end",
-                    f"{'*' if item.get('priority') else ' '} {item['name']:<35} {item['freq']/1e6:10.6f} MHz  {item['mode'].upper():>3}",
+                    f"{'*' if item.get('priority') else ' '} {item['name']:<35} "
+                    f"{item['freq']/1e6:10.6f} MHz  {item['mode'].upper():>3}"
+                    + (f" · {tone}" if tone else ""),
                 )
             self._apply_band_styles()
 
@@ -861,7 +880,9 @@ class HamScanGUI:
                 return
             name = f"{st.get('band') or 'Saved'} {st['freq']/1e6:.6f} MHz"
             try:
-                self.engine.add_favorite(name, st["freq"], st.get("mode") or "fm")
+                self.engine.add_favorite(
+                    name, st["freq"], st.get("mode") or "fm", tone=st.get("tone")
+                )
                 status.configure(text="Active signal saved to Favorites.", fg=GREEN)
                 refresh()
             except Exception as exc:
@@ -926,6 +947,14 @@ class HamScanGUI:
             except Exception as exc:
                 status.configure(text=f"Import failed: {exc}", fg=RED)
 
+        def import_csv():
+            try:
+                count, path = self.engine.favorites.import_merge(Path.home() / "hamscan-favorites.csv")
+                refresh()
+                status.configure(text=f"Merged {count} CHIRP channel(s) from {path}", fg=GREEN)
+            except Exception as exc:
+                status.configure(text=f"CHIRP CSV import failed: {exc}", fg=RED)
+
         def listen_from_form():
             try:
                 freq = float(freq_var.get().strip()) * 1_000_000.0
@@ -940,6 +969,7 @@ class HamScanGUI:
             ("Toggle priority", toggle_priority),
             ("Export JSON", export_favs),
             ("Import JSON", import_favs),
+            ("Import CHIRP CSV", import_csv),
         ):
             self._dialog_button(tools, text, callback).pack(side="left", padx=(0, 8))
         priority_var = tk.BooleanVar(value=self.priority_enabled_value)
@@ -965,6 +995,25 @@ class HamScanGUI:
 
         priority_check.configure(command=toggle_priority_scan)
 
+        interval_text = tk.StringVar(
+            value=f"Priority check every {self.priority_interval_value} ordinary chunks"
+        )
+        tk.Label(body, textvariable=interval_text, bg=BG, fg=MUTED, font=self._font(9)).pack(
+            anchor="w", padx=8, pady=(5, 0)
+        )
+
+        def interval_changed(value):
+            self.priority_interval_value = int(value)
+            interval_text.set(f"Priority check every {self.priority_interval_value} ordinary chunks")
+            self.engine.set_priority_interval(self.priority_interval_value)
+            self._save_state()
+
+        HScaleCanvas(
+            body, width=560, height=24, minv=2, maxv=40, step=1,
+            value=self.priority_interval_value, command=interval_changed,
+            bg=BG, accent=ACCENT,
+        ).pack(anchor="w", padx=6)
+
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(8, 2))
         for text, callback in (
@@ -989,7 +1038,9 @@ class HamScanGUI:
             return
         name = f"{st.get('band') or 'Saved'} {st['freq']/1e6:.6f} MHz"
         try:
-            self.engine.add_favorite(name, st["freq"], st.get("mode") or "fm")
+            self.engine.add_favorite(
+                name, st["freq"], st.get("mode") or "fm", tone=st.get("tone")
+            )
             self._apply_band_styles()
             self._append_log(f"Favorite saved: {name}")
         except Exception as exc:
@@ -1064,6 +1115,12 @@ class HamScanGUI:
             if not item:
                 return
             wav = item.get("wav") or "no audio clip"
+            identity_parts = [
+                tone_summary(item.get("tone")),
+                digital_metadata_summary(item.get("metadata")),
+            ]
+            identity = " · ".join(part for part in identity_parts if part)
+            identity = f"\n{identity}" if identity else ""
             extra = (
                 f" · listening {float(item.get('duration', 0.0)):.1f} s"
                 if item.get("kind") == "hit"
@@ -1074,7 +1131,7 @@ class HamScanGUI:
                     f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(item.get('ts', time.time())))}"
                     f" · {item.get('band', '')} · {item.get('mode', '').upper()}"
                     f" · SNR {float(item.get('snr', 0.0)):.1f} dB{extra}"
-                    f" · {item.get('voice_backend', 'heuristic')}\n{wav}"
+                    f" · {item.get('voice_backend', 'heuristic')}{identity}\n{wav}"
                 )
             )
 
@@ -1088,6 +1145,7 @@ class HamScanGUI:
                     f"{item.get('band') or 'Saved'} {item['freq']/1e6:.6f} MHz",
                     item["freq"],
                     item.get("mode") or "fm",
+                    tone=item.get("tone"),
                 )
                 detail.configure(text="Added this frequency to Favorites.", fg=GREEN)
                 self._apply_band_styles()
@@ -1108,6 +1166,9 @@ class HamScanGUI:
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(8, 2))
         for text, callback in (
+            ("Channel activity", lambda: (
+                self._stop_replay(), self._close_dialog(win), self._on_activity()
+            )),
             ("Replay clip", lambda: self._play_history_clip(selected())),
             ("+ Favorite", add_favorite),
             ("Permanent lockout", lockout),
@@ -1122,6 +1183,149 @@ class HamScanGUI:
         win.protocol("WM_DELETE_WINDOW", close)
         win.bind("<Escape>", lambda _event: close())
         refresh()
+
+    def _on_activity(self):
+        win, body = self._new_dialog(
+            "CHANNEL ACTIVITY", "Actual monitored hits · last heard, airtime and signal identity"
+        )
+        rows = []
+        sort_recent = tk.BooleanVar(value=True)
+        listbox = tk.Listbox(
+            body, bg=PANEL, fg=TEXT, selectbackground=GREEN_DARK,
+            selectforeground=TEXT, font=self._font(10), relief="flat", bd=0,
+            activestyle="none", highlightthickness=1, highlightbackground=BORDER,
+        )
+        listbox.pack(fill="both", expand=True, padx=2, pady=4)
+        detail = tk.Label(
+            body, text="", bg=BG, fg=MUTED, font=self._font(10),
+            anchor="w", justify="left", wraplength=1190,
+        )
+        detail.pack(fill="x", padx=4, pady=5)
+
+        def refresh():
+            nonlocal rows
+            rows = self.engine.history.activity_summary()
+            rows.sort(
+                key=(lambda row: row["last_heard"]) if sort_recent.get()
+                else (lambda row: row["activity_seconds"]),
+                reverse=True,
+            )
+            listbox.delete(0, "end")
+            if not rows:
+                listbox.insert("end", "No listening hits yet. Rejected checks are not counted.")
+            for row in rows:
+                last = time.strftime("%m-%d %H:%M:%S", time.localtime(row["last_heard"]))
+                identity_parts = [tone_summary(row.get("tone")), digital_metadata_summary(row.get("metadata"))]
+                identity = " · ".join(part for part in identity_parts if part)
+                text = (
+                    f"{row['freq']/1e6:11.6f} MHz · {row['hit_count']:3d} hits · "
+                    f"{row['activity_seconds']:7.1f}s · {last}"
+                )
+                listbox.insert("end", text + (f" · {identity}" if identity else ""))
+
+        def selected():
+            selected_indexes = listbox.curselection()
+            if not selected_indexes or not rows:
+                return None
+            index = int(selected_indexes[0])
+            return rows[index] if index < len(rows) else None
+
+        def show_detail(_event=None):
+            row = selected()
+            if row:
+                detail.configure(text=(
+                    f"{row.get('band') or ''} · {row.get('mode', 'fm').upper()} · "
+                    f"{row['hit_count']} hit(s) · last heard "
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(row['last_heard']))}"
+                ))
+
+        def listen():
+            row = selected()
+            if not row:
+                detail.configure(text="Select a channel first.", fg=AMBER)
+                return
+            try:
+                self.engine.start_manual(row["freq"], row.get("mode") or "fm")
+                self._close_dialog(win)
+            except Exception as exc:
+                detail.configure(text=str(exc), fg=RED)
+
+        def export():
+            try:
+                path, count = self.engine.history.export_activity_csv(
+                    Path.home() / "hamscan-activity.csv"
+                )
+                detail.configure(text=f"Exported {count} active channels to {path}", fg=GREEN)
+            except Exception as exc:
+                detail.configure(text=f"Export failed: {exc}", fg=RED)
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=6)
+        for text, callback in (
+            ("Listen now", listen), ("Export CSV", export), ("Refresh", refresh),
+            ("Recent / busiest", lambda: (sort_recent.set(not sort_recent.get()), refresh())),
+            ("Close", lambda: self._close_dialog(win)),
+        ):
+            self._dialog_button(buttons, text, callback).pack(side="left", padx=(0, 8))
+        listbox.bind("<<ListboxSelect>>", show_detail)
+        listbox.bind("<Double-Button-1>", lambda _event: listen())
+        win.bind("<Escape>", lambda _event: self._close_dialog(win))
+        refresh()
+
+    def _on_region(self):
+        win, body = self._new_dialog(
+            "REGION & SERVICE PRESETS", "Band ranges and managed channels · custom Favorites are retained"
+        )
+        panel = tk.Frame(body, bg=PANEL, padx=24, pady=22)
+        panel.pack(fill="x", padx=2, pady=5)
+        region_var = tk.StringVar(value=self.region_value)
+        radio_style = dict(
+            bg=PANEL, fg=TEXT, selectcolor=PANEL3, activebackground=PANEL,
+            activeforeground=TEXT, highlightthickness=0, bd=0,
+            font=self._font(12, "bold"), anchor="w", justify="left",
+        )
+        for region_id, info in REGIONS.items():
+            tk.Radiobutton(
+                panel, text=info["name"], variable=region_var, value=region_id,
+                **radio_style,
+            ).pack(fill="x", pady=(5, 0))
+            tk.Label(
+                panel, text=info["description"], bg=PANEL, fg=MUTED,
+                font=self._font(10), anchor="w", justify="left", wraplength=1120,
+            ).pack(fill="x", padx=28, pady=(2, 10))
+        tk.Label(
+            body,
+            text=(
+                "Changing the preset updates band extents/mode segments, managed calling/service channels "
+                "and Weather availability.\n"
+                "Your custom Favorites, priorities, band profiles and PPM correction are preserved.\n\n"
+                "National allocations and permitted services vary within every IARU region. "
+                "Check your local band plan; these are practical receive-only defaults, not legal advice."
+            ),
+            bg=BG, fg=MUTED, font=self._font(11), justify="left", anchor="w",
+            wraplength=1160,
+        ).pack(fill="x", padx=10, pady=12)
+        status = tk.Label(body, text="", bg=BG, fg=GREEN, font=self._font(10), anchor="w")
+        status.pack(fill="x", padx=10, pady=4)
+
+        def apply_selected():
+            region_id = region_var.get()
+            self.region_value = region_id
+            apply_region(region_id)
+            self.visible_bands = [b for b in BANDS if not b.get("hidden")]
+            visible_ids = {b["id"] for b in self.visible_bands}
+            self.band_enabled.intersection_update(visible_ids)
+            self.engine.set_bands(self.band_enabled)
+            self.engine.install_region_presets(region_id)
+            self._build_band_buttons()
+            self._apply_band_styles()
+            self._save_state()
+            status.configure(text=f"Applied {region_info(region_id)['name']}; custom Favorites retained.")
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", padx=4, pady=8)
+        self._dialog_button(buttons, "Apply preset", apply_selected).pack(side="left", padx=(0, 8))
+        self._dialog_button(buttons, "Close", lambda: self._close_dialog(win)).pack(side="left")
 
     def _on_detection(self):
         win, body = self._new_dialog(
@@ -1364,6 +1568,11 @@ class HamScanGUI:
             buttons,
             "Band profiles",
             lambda: (self._close_dialog(win), self._on_band_profiles()),
+        ).pack(side="left", padx=(0, 8))
+        self._dialog_button(
+            buttons,
+            "Region / presets",
+            lambda: (self._close_dialog(win), self._on_region()),
         ).pack(side="left", padx=(0, 8))
         self._dialog_button(buttons, "Close", lambda: self._close_dialog(win)).pack(side="left")
         refresh()
@@ -1683,6 +1892,12 @@ class HamScanGUI:
             parts.append(mode.upper())
         if state == "listening" and st.get("label"):
             parts.append(st["label"].upper())
+        if state == "listening" and st.get("tone"):
+            parts.append(tone_summary(st["tone"]))
+        if state == "listening" and st.get("digital_metadata"):
+            identity = digital_metadata_summary(st["digital_metadata"])
+            if identity:
+                parts.append(identity)
         self.meta_label.configure(text="  ·  ".join(parts))
         self.msg_label.configure(text=st.get("message", ""))
 
@@ -1765,8 +1980,11 @@ class HamScanGUI:
             ).pack(side="left", padx=14)
         elif state == "listening":
             btn(self.action_frame, "▶  RESUME SCAN", self._on_resume, GREEN, BG, padx=20).pack(side="left", fill="y")
-            btn(self.action_frame, "Open in SDR++ Brown", self._on_sdrpp, PANEL3, TEXT, padx=12, pady=8, font=f_btn).pack(
+            btn(self.action_frame, "Open SDR++", self._on_sdrpp, PANEL3, TEXT, padx=10, pady=8, font=f_btn).pack(
                 side="left", padx=(8, 0), fill="y"
+            )
+            btn(self.action_frame, "Previous", self.engine.previous_channel, PANEL2, TEXT, padx=8, pady=8, font=f_btn).pack(
+                side="left", padx=(6, 0), fill="y"
             )
             btn(self.action_frame, "−1k", lambda: self.engine.retune(-1000), PANEL2, TEXT, padx=8, pady=8, font=f_btn).pack(
                 side="left", padx=(8, 0), fill="y"
@@ -1787,6 +2005,31 @@ class HamScanGUI:
             btn(self.action_frame, "■  STOP", self._on_stop, PANEL3, TEXT, padx=14).pack(side="left", padx=(8, 0), fill="y")
 
     # ---------------- canvas drawing ----------------
+
+    def _on_spectrum_click(self, event):
+        if self.status.get("state") not in ("scanning", "checking"):
+            return "break"
+        spec = self.status.get("spectrum") or {}
+        lo, hi = spec.get("lo"), spec.get("hi")
+        width = self.spectrum_canvas.winfo_width()
+        pad_left, pad_right = 48, 14
+        plot_width = max(1, width - pad_left - pad_right)
+        if not lo or not hi or hi <= lo or not pad_left <= event.x <= width - pad_right:
+            return "break"
+        freq = float(lo) + (event.x - pad_left) / plot_width * (float(hi) - float(lo))
+        peaks = spec.get("peaks") or []
+        if peaks:
+            nearest = min(peaks, key=lambda peak: abs(float(peak[0]) - freq))
+            pixels = abs(float(nearest[0]) - freq) / (float(hi) - float(lo)) * plot_width
+            if pixels <= 24:
+                freq = float(nearest[0])
+        band = next((b for b in self.visible_bands if b["name"] == self.status.get("band")), None)
+        mode = modes_for_freq(band, freq)[0] if band else "fm"
+        try:
+            self.engine.start_manual(freq, mode)
+        except Exception as exc:
+            self.engine._log(f"Tap-to-tune failed: {exc}")
+        return "break"
 
     def _draw_spectrum(self):
         c = self.spectrum_canvas

@@ -63,6 +63,19 @@ def main():
         loaded = FavoritesStore(root)
         assert next(e for e in loaded.entries if e["name"] == "Imported repeater")["priority"]
         assert any(abs(e["freq"] - freq) <= 250 for e in loaded.entries), "import replaced rather than merged"
+        chirp = Path(root, "chirp.csv")
+        chirp.write_text(
+            "Location,Name,Frequency,Mode,Tone,rToneFreq,DtcsCode,DtcsPolarity\n"
+            "1,Local FM,146.725000,NFM,TSQL,88.5,023,N\n"
+            "2,Local DCS,446.500000,FM,DTCS,88.5,047,I\n"
+        )
+        count, _ = loaded.import_merge(chirp)
+        assert count == 2
+        assert next(e for e in loaded.entries if e["name"] == "Local FM")["tone"]["frequency"] == 88.5
+        dcs_channel = next(e for e in loaded.entries if e["name"] == "Local DCS")
+        assert dcs_channel["tone"]["code"] == "047" and dcs_channel["tone"]["polarity"] == "I"
+        updated = loaded.add("Local DCS renamed", dcs_channel["freq"], "fm")
+        assert updated["tone"]["code"] == "047"
         favs.restore_defaults()
         assert not any(e.get("priority") for e in favs.entries)
 
@@ -98,11 +111,24 @@ def main():
         with wave.open(candidate["wav"], "rb") as wav:
             assert wav.getnchannels() == 1 and wav.getframerate() == 48000
             assert wav.getnframes() > initial_frames
+        history.update_hit_metadata(hit["id"], {"slot": 2, "talkgroup": 19535})
         history.end_hit(hit["id"], 4.25)
         rows = history.list_history()
         ended = next(row for row in rows if row["id"] == hit["id"])
         assert ended["ended"] is True and abs(ended["duration"] - 4.25) < 0.001
+        assert ended["metadata"] == {"slot": 2, "talkgroup": 19535}
         assert any(row["id"] == candidate["id"] for row in rows)
+        second = history.start_hit("2m", 146_520_100, "fm", 10, "voice")
+        history.end_hit(second["id"], 1.75)
+        activity = history.activity_summary()
+        assert len(activity) == 1
+        assert activity[0]["hit_count"] == 2
+        assert abs(activity[0]["activity_seconds"] - 6.0) < 0.001
+        assert activity[0]["metadata"]["talkgroup"] == 19535
+        exported, count = history.export_activity_csv(Path(root, "activity.csv"))
+        exported_text = exported.read_text()
+        assert count == 1 and "19535" in exported_text
+        assert "146520000" in exported_text
 
         # The bounded audio quota should remove oldest files, never corrupt the
         # JSONL history or prevent newer clips from being saved.

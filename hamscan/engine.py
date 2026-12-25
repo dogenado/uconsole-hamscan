@@ -21,6 +21,7 @@ from rtlsdr import RtlSdr, RtlSdrError, capture_spectrum, chunk_centers, find_ca
 from sdrpp_launch import launch_sdrpp, sdrpp_running
 from iq_demod import IQDemodProcess
 from storage import ClipWriter, FavoritesStore, HistoryStore, LockoutStore
+from tones import detect_subaudible
 from vad import VoiceVerifier
 
 AUDIO_SR = 48000
@@ -134,7 +135,10 @@ class ScannerEngine:
         self.volume = 0.8
         self.squelch = 0.0
         self.priority_enabled = True
+        self.priority_interval = 10
         self._manual_request = None
+        self._current_channel = None
+        self._previous_channel = None
 
         self._lock = threading.RLock()
         self._log_file = Path.home() / ".config" / "hamscan" / "hamscan.log"
@@ -386,6 +390,10 @@ class ScannerEngine:
         with self._lock:
             self.priority_enabled = bool(enabled)
 
+    def set_priority_interval(self, chunks):
+        with self._lock:
+            self.priority_interval = int(max(2, min(40, round(float(chunks)))))
+
     def set_squelch(self, level):
         with self._lock:
             self.squelch = max(0.0, min(0.25, float(level)))
@@ -405,9 +413,9 @@ class ScannerEngine:
         with self._lock:
             self.record_audio = bool(enabled)
 
-    def add_favorite(self, name, freq, mode="fm"):
+    def add_favorite(self, name, freq, mode="fm", tone=None):
         with self._lock:
-            entry = self.favorites.add(name, freq, mode)
+            entry = self.favorites.add(name, freq, mode, tone=tone)
         self._log(f"Saved favorite: {entry['name']} at {fmt_freq(freq)} MHz ({mode.upper()})")
         return entry
 
@@ -419,7 +427,14 @@ class ScannerEngine:
     def restore_favorite_defaults(self):
         with self._lock:
             self.favorites.restore_defaults()
-        self._log("Restored default favorite channels.")
+        self._log("Restored regional favorite-channel defaults.")
+
+    def install_region_presets(self, region_id):
+        """Change regional presets without deleting user-created memories."""
+        with self._lock:
+            result = self.favorites.install_region_presets(region_id)
+        self._log(f"Regional channel presets: {region_id}; custom Favorites preserved")
+        return result
 
     def lockout_frequency(self, freq, label="manual lockout"):
         freq = float(freq)
@@ -481,6 +496,16 @@ class ScannerEngine:
             message=f"Tuning {fmt_freq(freq)} MHz ({mode.upper()}) - manual monitor",
         )
         self._log(f"Manual monitor: {fmt_freq(freq)} MHz ({mode.upper()})")
+
+    def previous_channel(self):
+        with self._lock:
+            previous = self._previous_channel
+        if previous is None:
+            self._log("No previous channel yet.")
+            return False
+        freq, mode = previous
+        self.start_manual(freq, mode)
+        return True
 
     def _monitor_audio(self, x):
         """Scale playback only; squelch/volume never affect classification."""
@@ -674,16 +699,16 @@ class ScannerEngine:
                 ]
                 if not plan:
                     return slots
-                # Inject every ten ordinary chunks (~3 s at the current dwell,
-                # with longer gaps only while candidates are being verified).
-                # A final injection also runs when there are fewer than ten
-                # ordinary chunks so small/favorites-only scans still work.
+                # Inject at the configured ordinary-chunk interval (longer
+                # gaps are possible while candidates are being verified).
+                # A final injection also runs on a short final interval so
+                # small/favorites-only scans still check priorities.
                 out = []
                 for i, chunk in enumerate(plan):
                     out.append(chunk)
-                    if (i + 1) % 10 == 0:
+                    if (i + 1) % self.priority_interval == 0:
                         out.extend(slots)
-                if len(plan) % 10:
+                if len(plan) % self.priority_interval:
                     out.extend(slots)
                 return out
         return plan
@@ -1040,6 +1065,8 @@ class ScannerEngine:
         if not self.history:
             return None
         try:
+            if metrics.get("tone") is not None:
+                extra.setdefault("tone", metrics["tone"])
             return self.history.add_candidate(
                 band["name"],
                 float(freq),
@@ -1190,6 +1217,15 @@ class ScannerEngine:
                     )
                     history_metrics = confirm_metrics if accepts_confirm else combined_metrics
                     if accepts_confirm or accepts_combined:
+                        if mode == "fm" and (
+                            confirm_label == "voice" or combined_label == "voice"
+                        ):
+                            # Tone/Code identity is metadata only. It never
+                            # overrides VAD or opens audio on a silent carrier.
+                            history_metrics = dict(history_metrics)
+                            tone = detect_subaudible(s16_to_float(history_pcm))
+                            if tone:
+                                history_metrics["tone"] = tone
                         event = self._record_candidate(
                             band, tune_hz, mode, snr, f"{label} (confirmed)",
                             history_pcm, history_metrics,
@@ -1240,6 +1276,11 @@ class ScannerEngine:
         manual=False,
         digital_protocol=None,
     ):
+        channel = (float(tune_hz), str(mode))
+        with self._lock:
+            if self._current_channel != channel:
+                self._previous_channel = self._current_channel
+                self._current_channel = channel
         hit_started = time.time()
         hit_entry = None
         clip_writer = ClipWriter(None)
@@ -1258,6 +1299,8 @@ class ScannerEngine:
                     "voice_backend", "dsd-fme" if digital_protocol else self.voice.backend()
                 ),
                 digital_protocol=digital_protocol,
+                tone=metrics.get("tone"),
+                metadata=metrics.get("digital_metadata"),
             )
             if self.record_audio:
                 clip_writer = ClipWriter(wav_path)
@@ -1280,6 +1323,8 @@ class ScannerEngine:
             label=label,
             level=min(1.0, metrics.get("rms_raw", 0.0) * 4.0),
             voice_age=0.0,
+            tone=metrics.get("tone"),
+            digital_metadata=metrics.get("digital_metadata"),
             message=(
                 f"LISTENING: {fmt_freq(tune_hz)} MHz [{digital_protocol}] · DSD-FME decoded audio"
                 if digital_protocol else f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]"
@@ -1294,6 +1339,7 @@ class ScannerEngine:
         last_class = 0.0
         last_emit = 0.0
         last_level = 0.0
+        last_metadata = None
         voice_age = 0.0
         pending = b""
         classify_future = None
@@ -1396,6 +1442,12 @@ class ScannerEngine:
                     snapshot = proc.snapshot()
                     digital_protocol = snapshot.get("protocol") or digital_protocol
                     cur_label = f"{digital_protocol} digital"
+                    metadata = snapshot.get("metadata") or {}
+                    if metadata != last_metadata:
+                        last_metadata = dict(metadata)
+                        if self.history and hit_entry:
+                            self.history.update_hit_metadata(hit_entry.get("id"), metadata)
+                        self._emit(digital_metadata=metadata)
                     if snapshot.get("active"):
                         # Synchronized data/idle frames are still channel
                         # activity; decoded speech is not required to stay.
@@ -1415,6 +1467,7 @@ class ScannerEngine:
                     level=min(1.0, max(0.0, last_level * 4.0)),
                     label=cur_label,
                     voice_age=round(voice_age, 1),
+                    tone=metrics.get("tone"),
                     message=(
                         f"LISTENING: {fmt_freq(tune_hz)} MHz [{digital_protocol}] · DSD-FME decoded audio"
                         if digital_protocol else f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]"

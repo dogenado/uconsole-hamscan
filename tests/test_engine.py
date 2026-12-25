@@ -80,7 +80,11 @@ def fake_classifier(x, _sr=48000):
 
 def main():
     original = engine_module.classify_audio
+    original_tones = engine_module.detect_subaudible
     engine_module.classify_audio = fake_classifier
+    engine_module.detect_subaudible = lambda _x: {
+        "kind": "ctcss", "frequency": 88.5, "summary": "CTCSS 88.5 Hz"
+    }
     try:
         # A single voice-looking window must not enter LISTENING when the
         # follow-up window and both combined windows do not confirm it.
@@ -100,6 +104,7 @@ def main():
         result = e._verify_and_listen(BAND_BY_ID["weather"], 162_400_000.0, 12.0, 12_500)
         assert result == "listened", f"confirmed voice was rejected: {result}"
         assert len(listened) == 1, "listening loop not entered exactly once"
+        assert listened[0][7]["tone"]["frequency"] == 88.5
 
         # A real decoder sync wins on the first window; digital-looking audio
         # is insufficient when a decoder is installed but reports no sync.
@@ -227,12 +232,24 @@ def main():
         e.favorites = Favs()
         e.enabled = {"6m"}
         e.priority_enabled = True
+        e.priority_interval = 10
         plan = e._build_plan()
         priority_chunks = [chunk for chunk in plan if chunk[0]["id"] == "priority"]
         assert len(priority_chunks) == 1, plan
         assert priority_chunks[0][1] == 162_400_000.0
         e.priority_enabled = False
         assert len(e._build_plan()) == 2
+        e.priority_enabled = True
+        e.enabled = {"emergency"}
+        e.set_priority_interval(3)
+        plan = e._build_plan()
+        assert sum(chunk[0]["id"] == "priority" for chunk in plan) == 2
+        assert len(plan) == 7
+        e._previous_channel = (146_520_000.0, "fm")
+        previous_calls = []
+        e.start_manual = lambda freq, mode: previous_calls.append((freq, mode))
+        assert e.previous_channel()
+        assert previous_calls == [(146_520_000.0, "fm")]
 
         # Speaker squelch must mute quiet playback but never alter the PCM
         # classified by the voice activity detector or saved to a WAV clip.
@@ -287,6 +304,7 @@ def main():
         assert dev.gain == 21.0 and e._demod_gain_db == 21.0
     finally:
         engine_module.classify_audio = original
+        engine_module.detect_subaudible = original_tones
 
     print("test_engine: OK")
 

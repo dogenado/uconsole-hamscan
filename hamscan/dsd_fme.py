@@ -19,6 +19,21 @@ from pathlib import Path
 
 import numpy as np
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_ACTIVE_SLOT_RE = re.compile(r"\[SLOT\s*([12])\]")
+_CALL_RE = re.compile(
+    r"\b(MYCALL|URCALL|RPT1|RPT2)[:= ]+([A-Z0-9/_ -]{2,12}?)"
+    r"(?=\s+(?:MYCALL|URCALL|RPT1|RPT2)\b|$)",
+    re.IGNORECASE,
+)
+_METADATA_PATTERNS = {
+    "color_code": re.compile(r"\bColor Code=(\d{1,2})\b", re.IGNORECASE),
+    "talkgroup": re.compile(r"\b(?:TGT|TGID|TG)=(\d+)\b", re.IGNORECASE),
+    "source_id": re.compile(r"\b(?:SRC|SRCID)=(\d+)\b", re.IGNORECASE),
+    "nac": re.compile(r"\bNAC:\s*([0-9A-F]{3})\b", re.IGNORECASE),
+    "ran": re.compile(r"\bRAN\s+(\d{1,2})\b", re.IGNORECASE),
+}
+
 # DSD-FME uses +P25p1/+P25p2 rather than the longer display names. NXDN's
 # frame printer emits an unsigned positive line, unlike the other sync types.
 _SYNC_RE = re.compile(
@@ -90,6 +105,39 @@ def parse_sync_log(text):
 def sync_is_inactive(line):
     lowered = str(line).lower()
     return "no carrier" in lowered or re.search(r"\bsync:\s*-", lowered) is not None
+
+
+def parse_metadata_line(line):
+    """Extract only identity fields explicitly printed by DSD-FME."""
+    text = _ANSI_RE.sub("", str(line))
+    result = {}
+    for name, pattern in _METADATA_PATTERNS.items():
+        match = pattern.search(text)
+        if match:
+            value = match.group(1)
+            result[name] = int(value) if name != "nac" else value.upper()
+    active_slot = _ACTIVE_SLOT_RE.search(text) or re.search(
+        r"\bSLOT\s*([12])(?=\s+(?:TGT|TGID|TG)=)", text
+    )
+    if active_slot:
+        result["slot"] = int(active_slot.group(1))
+    for call in _CALL_RE.finditer(text):
+        result[call.group(1).lower()] = call.group(2).strip()
+    return result
+
+
+def digital_metadata_summary(metadata):
+    if not metadata:
+        return ""
+    parts = []
+    for key, prefix in (
+        ("color_code", "CC"), ("slot", "TS"), ("talkgroup", "TG"),
+        ("source_id", "SRC"), ("nac", "NAC"), ("ran", "RAN"),
+        ("mycall", "MY"), ("urcall", "UR"), ("rpt1", "RPT1"), ("rpt2", "RPT2"),
+    ):
+        if metadata.get(key) not in (None, ""):
+            parts.append(f"{prefix}{metadata[key]}")
+    return " · ".join(parts)
 
 
 def decoded_to_48k_mono(raw, channels=1):
@@ -273,6 +321,7 @@ class DsdMonitor:
     def __init__(self, owner, args, initial_protocol, channels=1):
         self.owner = owner
         self.protocol = initial_protocol
+        self.metadata = {}
         self.last_sync = time.time() if initial_protocol else 0.0
         self.sync_active = bool(initial_protocol)
         self.error = None
@@ -305,7 +354,9 @@ class DsdMonitor:
             with self.proc.stderr:
                 for raw_line in self.proc.stderr:
                     line = raw_line.decode(errors="ignore").rstrip()
+                    metadata = parse_metadata_line(line)
                     with self._lock:
+                        self.metadata.update(metadata)
                         self._tail = (self._tail + [line])[-200:]
                         match = _SYNC_RE.search(line)
                         nxdn = _NXDN_SYNC_RE.search(line)
@@ -359,6 +410,7 @@ class DsdMonitor:
                 "protocol": self.protocol,
                 "active": self.sync_active,
                 "last_sync": self.last_sync,
+                "metadata": dict(self.metadata),
                 "tail": list(self._tail[-20:]),
                 "running": self.proc.poll() is None,
                 "returncode": self.proc.poll(),

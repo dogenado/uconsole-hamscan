@@ -20,9 +20,17 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 
 ![HamScan history and recordings](docs/screenshots/history.png)
 
+**Channel activity** — hit counts, listening time, recent/busiest sorting and CSV export:
+
+![HamScan channel activity](docs/screenshots/channel-activity.png)
+
 **Detection and audio** — optional neural VAD, its speech threshold, and speaker test:
 
 ![HamScan detection and audio settings](docs/screenshots/detection.png)
+
+**Regional/service presets** — switch managed bands and channels without losing custom memories:
+
+![HamScan regional and service presets](docs/screenshots/region-presets.png)
 
 **Band profiles** — per-band threshold and tuner-gain overrides, with individual/global reset:
 
@@ -38,6 +46,12 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 
 ## What it does
 
+- **Regional/service presets** under Detection / audio → Region / presets:
+  US/Canada or IARU Region 1-oriented ham ranges, mode segments, calling
+  channels, Weather availability and service lists. Managed presets can change
+  without deleting custom Favorites, priorities, band profiles or PPM settings.
+  National allocations vary within every region; these are receive-only
+  starting points, not legal advice.
 - Band picker **inside the app** (click each row to toggle it): 12m, 10m, 6m,
   4m, 2m, 1.25m, 70cm, 33cm, 23cm, plus:
   - **Weather** — NOAA Weather Radio channels 162.400–162.550 MHz (NFM, US/Canada).
@@ -53,10 +67,12 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
     **Listen now** manually monitors any entered channel without entering the
     normal scan, and does not auto-resume on its own. **Toggle priority**
     priorities can be checked alongside any selected bands (including when
-    Favs itself is off), injected about every ten chunks plus on short passes.
-    JSON import/export uses `~/hamscan-favorites.json`; import merges matching
-    frequencies while preserving other memories. Priorities survive edits,
-    import/export and named-channel updates. Escape closes dialogs safely.
+    Favs itself is off), injected at a GUI-adjustable interval plus on short
+    passes. JSON import/export uses `~/hamscan-favorites.json`; CHIRP CSV import
+    uses `~/hamscan-favorites.csv`. Imports merge matching frequencies while
+    preserving other memories. CHIRP CTCSS/DCS metadata is retained, as are
+    priorities through edits, import/export and named-channel updates. Escape
+    closes dialogs safely.
   `Common` / `All` / `None` shortcuts are provided; the selection is remembered
   next time.
 - Scans each 2 MHz chunk with librtlsdr, builds a spectrum, and picks out
@@ -70,7 +86,12 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   model is MIT-licensed, works with `onnxruntime` and NumPy, and does not need
   PyTorch. The original voice-band energy/dynamics classifier remains an
   automatic fallback. Idle repeaters, static, constant tones and spurs are
-  rejected, while voice-like hits get a second confirmation window.
+  rejected, while voice-like hits get a second confirmation window. Confirmed
+  FM voice also gets **CTCSS/DCS identification** with patience for slow DCS
+  framing. Tone/code identity is metadata only; it never opens squelch or
+  overrides VAD. Recovered tone/code and confidence are saved to candidates,
+  hits and Favorites. DCS rotation/polarity aliases are shown rather than
+  presented as uniquely identifiable codes.
 - **Fast in-process I/Q demodulation** (on by default) reuses the open
   RTL-SDR instead of starting `rtl_fm` for every candidate/mode. Polyphase
   filtering computes only retained samples, capture and demodulation run in
@@ -92,6 +113,9 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   - **Auto-resume when signal ends** is on by default; it resumes scanning
     after the configured hang interval (default 8 s). Manual Listen Now does
     not auto-resume.
+  - **Tap the spectrum** to monitor the clicked frequency (snapping to a
+    nearby detected peak), or use **Previous** to return to the prior channel.
+  - Analog CTCSS/DCS and digital identity appear alongside the frequency/mode.
   - **+ Fav** saves the current frequency/mode as a named memory.
   - **Lockout** permanently skips the current channel and resumes scanning;
     use **History / clips → Clear ALL lockouts** if you want to clear it.
@@ -128,8 +152,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   identifies the mode, lets DSD-FME tune that single channel, and plays decoded
   speech through its existing volume, squelch and recording path. If DSD-FME is
   absent, the old audio-shape fallback remains available but supplies no
-  decoded digital voice, and Detection / audio says so explicitly. This is not
-  a trunk tracker and does not configure or bypass encryption. See the
+  decoded digital voice, and Detection / audio says so explicitly. DMR active
+  slot, color code, talkgroup and source ID, P25 NAC, NXDN RAN and available
+  D-Star callsign/repeater fields are extracted from actual decoder reports
+  and merged into the live hit/history. This is not a trunk tracker and does
+  not configure or bypass encryption. See the
   [optional decoder setup and notices](docs/dsd-fme.md).
 - `Esc` stops scanning/returns to idle. `Q` or **Quit** exits.
 - **Test beep** plays a short tone through the same audio path used when a
@@ -141,6 +168,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   result and listening duration. Selected clips can be replayed, favorited,
   or permanently locked out. History entries and hit timing are still kept
   when WAV recording is switched off.
+- **History / clips → Channel activity** aggregates actual listening hits by
+  frequency, with hit count, accumulated listening time, last heard and known
+  tone/digital identity. Rejected checks do not inflate activity counts. Open
+  a channel directly with Listen now, switch recent/busiest sorting, or export
+  `~/hamscan-activity.csv`.
 - With **Live audio while scanning** on, you hear each candidate briefly while
   it is being checked (`CHECKING`, amber badge). With it off, HamScan is silent
   while scanning and only plays audio after the badge turns green **LISTENING**
@@ -181,7 +213,9 @@ hamscan/
   engine.py         scanner state machine, rtl_fm verification, listening, spur comb
   rtlsdr.py         ctypes librtlsdr wrapper + spectrum/channel detection
   iq_demod.py       threaded polyphase analog demodulator + Popen-like stream
-  dsd_fme.py        real sync probes, decoded monitor + 8/48 kHz PCM routing
+  dsd_fme.py        real sync probes, decoded monitor + decoder metadata
+  tones.py          CTCSS analysis + clock/polarity/rotation DCS decoder
+  regions.py        regional bands, services + managed channel presets
   dsp.py            fallback voice/digital/tone/noise audio classifier
   vad.py            optional Silero inference, resampling, VAD confidence
   models/           pinned Silero VAD v6.2.3 ONNX model + checksum
@@ -194,7 +228,9 @@ tests/test_engine.py  offline verification, retry + device-lifecycle checks
 tests/test_storage.py  favorites, lockouts, history + WAV quota checks
 tests/test_vad.py   resampling, VAD hysteresis + optional ONNX inference
 tests/test_iq_demod.py  analog modes, filter boundaries + pipe lifecycle
-tests/test_dsd_fme.py  sync parsing, PCM conversion + decoder lifecycle
+tests/test_dsd_fme.py  sync parsing, PCM conversion + decoder metadata/lifecycle
+tests/test_tones.py    CTCSS tests + independent DCS/polarity/noise vectors
+tests/test_regions.py  regional plans + managed/custom channel migration
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
 
@@ -209,6 +245,8 @@ python3 tests/test_storage.py
 python3 tests/test_vad.py
 python3 tests/test_iq_demod.py
 python3 tests/test_dsd_fme.py
+python3 tests/test_tones.py
+python3 tests/test_regions.py
 ```
 
 They cover voice/noise/tone classification, local-floor candidate detection,
@@ -220,9 +258,12 @@ releasing the receiver when idle. `test_vad.py` also runs real inference if
 ONNX Runtime is installed. `test_iq_demod.py` confirms reference convolution
 boundaries, analog modulation, carrier suppression and the live PCM pipe
 lifecycle. `test_dsd_fme.py` checks genuine-sync parsing versus no-carrier text,
-P25 labels, DMR stereo/mono conversion and child-process cleanup. External
-DMR/YSF discriminator vectors have also been exercised through the wrapper on
-the CM4; they are not redistributed in this repository.
+P25 labels, DMR stereo/mono conversion, decoder metadata and child-process
+cleanup. `test_tones.py` pins DCS 023 to the published on-air word and verifies
+code recovery, polarity/aliases and noise rejection. `test_regions.py` covers
+band-plan switching and managed/custom channel migration. External DMR/YSF
+discriminator vectors have also been exercised through the wrapper on the CM4;
+they are not redistributed in this repository.
 
 ## Install (on the uConsole)
 
