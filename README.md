@@ -60,6 +60,14 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   PyTorch. The original voice-band energy/dynamics classifier remains an
   automatic fallback. Idle repeaters, static, constant tones and spurs are
   rejected, while voice-like hits get a second confirmation window.
+- **Fast in-process I/Q demodulation** (on by default) reuses the open
+  RTL-SDR instead of starting `rtl_fm` for every candidate/mode. Polyphase
+  filtering computes only retained samples, capture and demodulation run in
+  separate threads with bounded buffering, and warm-up suppresses filter
+  transients. On the CM4, measured FM/WFM demodulation takes about 43–48% of
+  real time and direct candidate checks save roughly 0.8–1.0 seconds compared
+  with the previous `rtl_fm` checks. Disable it under Detection / audio to use
+  `rtl_fm`; stream/device failures automatically fall back to `rtl_fm`.
 - On a voice hit it locks onto the frequency and plays the demodulated audio
   through the uConsole speaker/headphones.
 - In listening mode:
@@ -147,6 +155,7 @@ hamscan/
   gui.py            Tkinter UI
   engine.py         scanner state machine, rtl_fm verification, listening, spur comb
   rtlsdr.py         ctypes librtlsdr wrapper + spectrum/channel detection
+  iq_demod.py       threaded polyphase analog demodulator + Popen-like stream
   dsp.py            fallback voice/digital/tone/noise audio classifier
   vad.py            optional Silero inference, resampling, VAD confidence
   models/           pinned Silero VAD v6.2.3 ONNX model + checksum
@@ -158,6 +167,7 @@ tests/test_dsp.py   offline classifier, detector + comb detection checks
 tests/test_engine.py  offline verification, retry + device-lifecycle checks
 tests/test_storage.py  favorites, lockouts, history + WAV quota checks
 tests/test_vad.py   resampling, VAD hysteresis + optional ONNX inference
+tests/test_iq_demod.py  analog modes, filter boundaries + pipe lifecycle
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
 
@@ -170,6 +180,7 @@ python3 tests/test_dsp.py
 python3 tests/test_engine.py
 python3 tests/test_storage.py
 python3 tests/test_vad.py
+python3 tests/test_iq_demod.py
 ```
 
 They cover voice/noise/tone classification, local-floor candidate detection,
@@ -177,7 +188,8 @@ frequency-centroid accuracy, spur rejection, coverage of scan chunks,
 voice-window confirmation, adaptive retries, channel persistence, bounded
 recordings, VAD resampling/hysteresis, hit duration, and releasing the
 receiver when idle. `test_vad.py` also runs real inference if ONNX Runtime is
-installed.
+installed. `test_iq_demod.py` confirms reference convolution boundaries,
+analog modulation, carrier suppression and the live PCM pipe lifecycle.
 
 ## Install (on the uConsole)
 
@@ -223,6 +235,9 @@ licensing findings and intended integration path.
   A higher threshold reduces noise-driven checks; lower it for weak signals.
 - The first board's R820T2 tuner only covers roughly 24–1766 MHz, so HF bands
   below 12m are not scanned. 12m and 10m are the HF bands included.
+- The fast demodulator covers only the analog modes HamScan uses
+  (FM/WFM/AM/USB/LSB), not digital-mode decoding. Keep `rtl_fm` selected for
+  comparison/testing or if direct demodulation is unsuitable on another host.
 - Voice detection is aimed at analog voice (FM/AM/SSB). Morse/CW is not
   stopped on (keyed tones look like a tone), and digital modes are only stopped
   on when the checkbox is enabled.

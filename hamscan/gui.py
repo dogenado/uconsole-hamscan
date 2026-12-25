@@ -124,6 +124,7 @@ class HamScanGUI:
         self.engine.set_record_audio(self.record_audio_value)
         self.engine.set_vad_enabled(self.vad_enabled_value)
         self.engine.set_vad_threshold(self.vad_threshold_value)
+        self.engine.set_fast_demod(self.fast_demod_value)
         self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
@@ -153,6 +154,7 @@ class HamScanGUI:
         self.record_audio_value = True
         self.vad_enabled_value = True
         self.vad_threshold_value = 0.5
+        self.fast_demod_value = True
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -169,6 +171,7 @@ class HamScanGUI:
                 self.record_audio_value = bool(data.get("record_audio", self.record_audio_value))
                 self.vad_enabled_value = bool(data.get("vad_enabled", self.vad_enabled_value))
                 self.vad_threshold_value = float(data.get("vad_threshold", self.vad_threshold_value))
+                self.fast_demod_value = bool(data.get("fast_demod", self.fast_demod_value))
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
@@ -190,6 +193,7 @@ class HamScanGUI:
                 "record_audio": self.record_audio_value,
                 "vad_enabled": self.vad_enabled_value,
                 "vad_threshold": self.vad_threshold_value,
+                "fast_demod": self.fast_demod_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -1056,6 +1060,29 @@ class HamScanGUI:
             anchor="w",
         )
         check.pack(fill="x", anchor="w", pady=(0, 8))
+        fast_var = tk.BooleanVar(value=self.fast_demod_value)
+        fast_check = tk.Checkbutton(
+            panel,
+            text="Fast in-process I/Q demodulation (fewer rtl_fm startups)",
+            variable=fast_var,
+            bg=PANEL,
+            fg=TEXT,
+            selectcolor=PANEL3,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            highlightthickness=0,
+            bd=0,
+            font=self._font(10),
+            anchor="w",
+        )
+        fast_check.pack(fill="x", anchor="w", pady=(0, 8))
+
+        def toggle_fast():
+            self.fast_demod_value = bool(fast_var.get())
+            self.engine.set_fast_demod(self.fast_demod_value)
+            self._save_state()
+
+        fast_check.configure(command=toggle_fast)
 
         threshold_text = tk.StringVar(value=f"VAD threshold: {self.vad_threshold_value:.2f}")
         tk.Label(panel, textvariable=threshold_text, bg=PANEL, fg=TEXT, font=self._font(11, "bold")).pack(

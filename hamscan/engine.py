@@ -18,6 +18,7 @@ from bands import BAND_BY_ID, BANDS, modes_for_freq
 from dsp import classify_audio, float_to_s16_bytes, s16_to_float
 from rtlsdr import RtlSdr, RtlSdrError, capture_spectrum, chunk_centers, find_candidates
 from sdrpp_launch import launch_sdrpp, sdrpp_running
+from iq_demod import IQDemodProcess
 from storage import ClipWriter, FavoritesStore, HistoryStore, LockoutStore
 from vad import VoiceVerifier
 
@@ -124,6 +125,7 @@ class ScannerEngine:
         self.auto_resume_secs = AUTO_RESUME_SECONDS
         self.stop_on_digital = False
         self.live_audio = True
+        self.fast_demod = True
         self.record_audio = True
         self.volume = 0.8
 
@@ -336,6 +338,17 @@ class ScannerEngine:
 
     def set_vad_threshold(self, threshold):
         self.voice.set_threshold(threshold)
+
+    def set_fast_demod(self, enabled):
+        with self._lock:
+            self.fast_demod = bool(enabled)
+        if not enabled and not self.scanning.is_set():
+            self._close_dev()
+        self._log(
+            "Fast I/Q demodulation enabled."
+            if enabled
+            else "Using rtl_fm for candidate verification/listening."
+        )
 
     def set_record_audio(self, enabled):
         with self._lock:
@@ -558,6 +571,20 @@ class ScannerEngine:
         return freq
 
     def _start_rtl_fm(self, tune_hz, mode):
+        if self.fast_demod:
+            try:
+                self._ensure_dev()
+                proc = IQDemodProcess(self._dev, tune_hz, mode)
+                with self._lock:
+                    self._current_proc = proc
+                return proc
+            except Exception as exc:
+                self._log(f"Fast I/Q demodulator could not start: {exc}; trying rtl_fm.")
+                self.fast_demod = False
+                self._close_dev()
+        else:
+            # A normal rtl_fm child needs exclusive access to the receiver.
+            self._close_dev()
         cmd = [
             "rtl_fm",
             "-f",
@@ -845,7 +872,8 @@ class ScannerEngine:
     def _verify_and_listen(self, band, freq, snr, width):
         modes = self._modes_for_candidate(band, freq, width)
         self._pass_checks += 1
-        self._close_dev()
+        if not self.fast_demod:
+            self._close_dev()
         last_label = "no audio"
         if self.live_audio:
             self.audio.start()
@@ -871,6 +899,15 @@ class ScannerEngine:
             if not self.running or not self.scanning.is_set():
                 self._stop_proc(proc)
                 return "stopped"
+            if getattr(proc, "error", None):
+                self._log(
+                    f"Fast I/Q demodulation failed ({proc.error}); "
+                    "falling back to rtl_fm for subsequent checks."
+                )
+                self.fast_demod = False
+                self._stop_proc(proc)
+                self._close_dev()
+                continue
             if len(audio) < int(AUDIO_SR * 2 * VERIFY_SECONDS * 0.7):
                 self._stop_proc(proc)
                 continue
@@ -1107,6 +1144,12 @@ class ScannerEngine:
                     voice_age=round(voice_age, 1),
                     message=f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]",
                 )
+        if getattr(proc, "error", None):
+            self._log(
+                f"Direct demodulation failed during listening ({proc.error}); "
+                "subsequent candidates will use rtl_fm."
+            )
+            self.fast_demod = False
         if classify_future is not None:
             # Silero's session is reused by the single background worker. Drain
             # its last job before another verification can use that model.

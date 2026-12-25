@@ -28,6 +28,7 @@ def fake_engine(readings):
     e.scanning = threading.Event()
     e.scanning.set()
     e.live_audio = False
+    e.fast_demod = False
     e.stop_on_digital = False
     e._pass_checks = 0
     e._dev = None
