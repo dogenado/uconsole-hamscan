@@ -46,6 +46,13 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
     preloaded. Open **Favorites** to add, rename, remove, or restore channels.
     Frequency and mode are editable; **Save active signal** saves the current
     hit. Enable the Favs band to scan memories (new selections apply next pass).
+    **Listen now** manually monitors any entered channel without entering the
+    normal scan, and does not auto-resume on its own. **Toggle priority**
+    priorities can be checked alongside any selected bands (including when
+    Favs itself is off), injected about every ten chunks plus on short passes.
+    JSON import/export uses `~/hamscan-favorites.json`; import merges matching
+    frequencies while preserving other memories. Priorities survive edits,
+    import/export and named-channel updates. Escape closes dialogs safely.
   `Common` / `All` / `None` shortcuts are provided; the selection is remembered
   next time.
 - Scans each 2 MHz chunk with librtlsdr, builds a spectrum, and picks out
@@ -78,8 +85,9 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
     SDR++ Brown config is left untouched). Close SDR++ to return to HamScan,
     which resumes scanning automatically.
   - `−1k` / `+1k` fine-tunes the received frequency (useful for SSB).
-  - **Auto-resume when signal ends (~8 s)** is on by default; it resumes
-    scanning once no voice has been detected for ~8 seconds.
+  - **Auto-resume when signal ends** is on by default; it resumes scanning
+    after the configured hang interval (default 8 s). Manual Listen Now does
+    not auto-resume.
   - **+ Fav** saves the current frequency/mode as a named memory.
   - **Lockout** permanently skips the current channel and resumes scanning;
     use **History / clips → Clear ALL lockouts** if you want to clear it.
@@ -89,12 +97,14 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   confirmed on a second 1.2 s window before HamScan enters listening mode.
   Once confirmed it keeps playing continuously. This lets you hear what the
   scanner is checking even when the automatic voice test is not convinced.
-- **Detection / audio** opens the voice detector settings: enable or disable
-  neural VAD, adjust its independent threshold (0.2–0.8, default 0.5), see the
-  active backend and model/runtime errors, or play **Test beep**. Higher VAD
-  thresholds reject more noise false positives; lower ones favor weak/brief
-  speech. This is independent of the RF signal threshold and monitor volume.
-  Candidate/hit history stores the backend and VAD probabilities for tuning.
+- **Detection / audio** opens detector and monitor settings: enable/disable
+  neural VAD, adjust its independent threshold (0.2–0.8, default 0.5), compare
+  fast I/Q demodulation with `rtl_fm`, control speaker-only squelch (0–0.250
+  RMS, off by default), set auto-resume hang time (2–30 s, default 8 s), and
+  play **Test beep**. Higher VAD thresholds reject more noise false positives;
+  lower ones favor weak/brief speech. Squelch and monitor volume affect only
+  playback, never classification or WAV capture. Candidate/hit history stores
+  the backend and VAD probabilities for tuning.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
   indoor signals, raise it if you get too many candidates.
 - **Frequency correction** (`+` / `−` ppm, saved in `state.json`): RTL-SDR
@@ -186,7 +196,8 @@ python3 tests/test_iq_demod.py
 They cover voice/noise/tone classification, local-floor candidate detection,
 frequency-centroid accuracy, spur rejection, coverage of scan chunks,
 voice-window confirmation, adaptive retries, channel persistence, bounded
-recordings, VAD resampling/hysteresis, hit duration, and releasing the
+recordings, VAD resampling/hysteresis, priority scheduling and JSON import,
+squelch isolation, manual-resume state, hit duration, and releasing the
 receiver when idle. `test_vad.py` also runs real inference if ONNX Runtime is
 installed. `test_iq_demod.py` confirms reference convolution boundaries,
 analog modulation, carrier suppression and the live PCM pipe lifecycle.
@@ -241,6 +252,8 @@ licensing findings and intended integration path.
 - Voice detection is aimed at analog voice (FM/AM/SSB). Morse/CW is not
   stopped on (keyed tones look like a tone), and digital modes are only stopped
   on when the checkbox is enabled.
+- Dialogs use unmanaged full-screen overlays rather than a second i3 fullscreen
+  client; this avoids Tk/X11 `BadWindow` failures when returning to HamScan.
 - Reception indoors with the whip antenna is limited; extend the antenna and
   try near a window. Start with the default threshold, or lower it to ~6 dB
   for weak signals. Monitor volume affects only the speaker; classification

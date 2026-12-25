@@ -27,12 +27,14 @@ def fake_engine(readings):
     e.running = True
     e.scanning = threading.Event()
     e.scanning.set()
+    e.resume_evt = threading.Event()
     e.live_audio = False
     e.fast_demod = False
     e.stop_on_digital = False
     e._pass_checks = 0
     e._dev = None
     e._sdrpp_proc = None
+    e._manual_request = None
     e._lock = threading.RLock()
     e.history = None
     e.voice = None
@@ -133,6 +135,50 @@ def main():
         assert key in e._reject
         e.clear_rejects(True)
         assert key not in e._reject and e.lockouts.cleared
+
+        # Priority memories schedule alongside ordinary bands, including short
+        # plans, and disappear without touching the saved channel list.
+        class Favs:
+            entries = [
+                {"name": "NOAA local", "freq": 162_400_000, "mode": "fm", "priority": True}
+            ]
+
+        e.favorites = Favs()
+        e.enabled = {"6m"}
+        e.priority_enabled = True
+        plan = e._build_plan()
+        priority_chunks = [chunk for chunk in plan if chunk[0]["id"] == "priority"]
+        assert len(priority_chunks) == 1, plan
+        assert priority_chunks[0][1] == 162_400_000.0
+        e.priority_enabled = False
+        assert len(e._build_plan()) == 2
+
+        # Speaker squelch must mute quiet playback but never alter the PCM
+        # classified by the voice activity detector or saved to a WAV clip.
+        import numpy as np
+
+        t = np.arange(960) / 48000.0
+        e.squelch = 0.05
+        e.volume = 0.8
+        quiet = (0.005 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        assert not e._monitor_audio(quiet).any()
+        loud = (0.2 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        assert np.allclose(e._monitor_audio(loud), loud * 0.8)
+
+        # The resume flag is needed to interrupt an old listener but must be
+        # cleared when dispatching a newly requested manual monitor.
+        e = fake_engine([])
+        e._manual_request = (146_520_000.0, "fm")
+        e.resume_evt.set()
+        observed = []
+
+        def check_manual(*args, **kwargs):
+            observed.append((kwargs.get("manual"), e.resume_evt.is_set()))
+            return "resume"
+
+        e._listen_loop = check_manual
+        e._run_once()
+        assert observed == [(True, False)], observed
     finally:
         engine_module.classify_audio = original
 

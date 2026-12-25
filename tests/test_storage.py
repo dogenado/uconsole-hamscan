@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Offline checks for channel memories, history and bounded recordings."""
+import json
 import os
 import sys
 import tempfile
@@ -45,6 +46,25 @@ def main():
         assert sum(abs(e["freq"] - 162_400_000) <= 250 for e in favs.entries) == 1
         favs.restore_defaults()
         assert len(favs.entries) == len(DEFAULT_FAVORITES), "restore defaults failed"
+
+        favs.entries[0]["priority"] = True
+        favs.replace_all(favs.entries)
+        freq = favs.entries[0]["freq"]
+        favs.add("Renamed priority", freq, favs.entries[0]["mode"])
+        assert next(e for e in favs.entries if abs(e["freq"] - freq) <= 250)["priority"]
+        export_path = favs.export_to(Path(root, "export.json"))
+        assert json.loads(export_path.read_text())
+        incoming = Path(root, "incoming.json")
+        incoming.write_text(json.dumps({"channels": [
+            {"name": "Imported repeater", "freq": 147_030_000, "mode": "fm", "priority": True}
+        ]}))
+        count, _ = favs.import_merge(incoming)
+        assert count == 1
+        loaded = FavoritesStore(root)
+        assert next(e for e in loaded.entries if e["name"] == "Imported repeater")["priority"]
+        assert any(abs(e["freq"] - freq) <= 250 for e in loaded.entries), "import replaced rather than merged"
+        favs.restore_defaults()
+        assert not any(e.get("priority") for e in favs.entries)
 
         locks = LockoutStore(root)
         locks.add(443_025_000, "test spur")

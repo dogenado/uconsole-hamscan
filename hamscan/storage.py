@@ -89,7 +89,14 @@ class FavoritesStore(JsonStore):
                 name = str(item.get("name") or f"{freq / 1e6:.6f} MHz")[:60]
                 if not (24_000_000 <= freq <= 1_766_000_000) or mode not in MODES:
                     continue
-                out.append({"name": name, "freq": freq, "mode": mode})
+                out.append(
+                    {
+                        "name": name,
+                        "freq": freq,
+                        "mode": mode,
+                        "priority": bool(item.get("priority", False)),
+                    }
+                )
             except Exception:
                 continue
         out.sort(key=lambda e: e["freq"])
@@ -110,7 +117,13 @@ class FavoritesStore(JsonStore):
         if mode not in MODES:
             raise ValueError("Mode must be FM, WFM, AM, USB, or LSB")
         name = str(name or "").strip() or f"{freq / 1e6:.6f} MHz {mode.upper()}"
-        entry = {"name": name[:60], "freq": freq, "mode": mode}
+        previous = next((e for e in self.entries if abs(e["freq"] - freq) <= 250), None)
+        entry = {
+            "name": name[:60],
+            "freq": freq,
+            "mode": mode,
+            "priority": bool(previous.get("priority", False)) if previous else False,
+        }
         self._normalize([entry])  # validate before changing the list
         entries = [e for e in self.entries if abs(e["freq"] - freq) > 250]
         entries.append(entry)
@@ -124,6 +137,31 @@ class FavoritesStore(JsonStore):
             self.apply_to_band()
             return removed
         return None
+
+    def export_to(self, path):
+        path = Path(path).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(self.entries, indent=2) + "\n")
+        tmp.replace(path)
+        return path
+
+    def import_merge(self, path):
+        path = Path(path).expanduser()
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            data = data.get("channels", [])
+        if not isinstance(data, list):
+            raise ValueError("Expected a JSON channel list or {'channels': [...]}")
+        incoming = self._normalize(data)
+        if not incoming:
+            raise ValueError("No valid favorite channels in that file")
+        merged = {
+            e["freq"]: e for e in self.entries if not any(abs(e["freq"] - n["freq"]) <= 250 for n in incoming)
+        }
+        merged.update({e["freq"]: e for e in incoming})
+        self.replace_all(list(merged.values()))
+        return len(incoming), path
 
     def channel_tuples(self):
         return [(float(e["freq"]), [e["mode"]]) for e in self.entries]

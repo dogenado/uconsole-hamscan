@@ -118,13 +118,15 @@ class HamScanGUI:
         self.engine = ScannerEngine(self.q)
         self.engine.set_bands(self.band_enabled)
         self.engine.set_threshold(self.threshold_value)
-        self.engine.set_auto_resume(self.auto_resume_value)
+        self.engine.set_auto_resume(self.auto_resume_value, self.auto_resume_secs)
         self.engine.set_stop_on_digital(self.digital_value)
         self.engine.set_live_audio(self.live_audio_value)
         self.engine.set_record_audio(self.record_audio_value)
         self.engine.set_vad_enabled(self.vad_enabled_value)
         self.engine.set_vad_threshold(self.vad_threshold_value)
         self.engine.set_fast_demod(self.fast_demod_value)
+        self.engine.set_priority_enabled(self.priority_enabled_value)
+        self.engine.set_squelch(self.squelch_value)
         self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
@@ -149,12 +151,15 @@ class HamScanGUI:
     def _load_state(self):
         self.threshold_value = DEFAULT_THRESHOLD_DB
         self.auto_resume_value = True
+        self.auto_resume_secs = 8.0
         self.digital_value = False
         self.live_audio_value = True
         self.record_audio_value = True
         self.vad_enabled_value = True
         self.vad_threshold_value = 0.5
         self.fast_demod_value = True
+        self.priority_enabled_value = True
+        self.squelch_value = 0.0
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -166,12 +171,15 @@ class HamScanGUI:
                     self.band_enabled = set(bands)
                 self.threshold_value = float(data.get("threshold_db", self.threshold_value))
                 self.auto_resume_value = bool(data.get("auto_resume", self.auto_resume_value))
+                self.auto_resume_secs = float(data.get("auto_resume_secs", self.auto_resume_secs))
                 self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
                 self.live_audio_value = bool(data.get("live_audio", self.live_audio_value))
                 self.record_audio_value = bool(data.get("record_audio", self.record_audio_value))
                 self.vad_enabled_value = bool(data.get("vad_enabled", self.vad_enabled_value))
                 self.vad_threshold_value = float(data.get("vad_threshold", self.vad_threshold_value))
                 self.fast_demod_value = bool(data.get("fast_demod", self.fast_demod_value))
+                self.priority_enabled_value = bool(data.get("priority_enabled", self.priority_enabled_value))
+                self.squelch_value = float(data.get("squelch", self.squelch_value))
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
@@ -179,6 +187,8 @@ class HamScanGUI:
         self.threshold_value = max(5.0, min(20.0, self.threshold_value))
         self.ppm_value = max(-100, min(100, self.ppm_value))
         self.vad_threshold_value = max(0.2, min(0.8, self.vad_threshold_value))
+        self.auto_resume_secs = max(2.0, min(30.0, self.auto_resume_secs))
+        self.squelch_value = max(0.0, min(0.25, self.squelch_value))
         self.volume_percent = max(0, min(100, self.volume_percent))
 
     def _save_state(self):
@@ -188,12 +198,15 @@ class HamScanGUI:
                 "bands": sorted(self.band_enabled),
                 "threshold_db": self.threshold_value,
                 "auto_resume": self.auto_resume_value,
+                "auto_resume_secs": self.auto_resume_secs,
                 "stop_on_digital": self.digital_value,
                 "live_audio": self.live_audio_value,
                 "record_audio": self.record_audio_value,
                 "vad_enabled": self.vad_enabled_value,
                 "vad_threshold": self.vad_threshold_value,
                 "fast_demod": self.fast_demod_value,
+                "priority_enabled": self.priority_enabled_value,
+                "squelch": self.squelch_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -381,7 +394,7 @@ class HamScanGUI:
         ).pack(fill="x")
         tk.Checkbutton(
             opts,
-            text="Auto-resume when signal ends (~8 s)",
+            text="Auto-resume when signal ends",
             variable=self.auto_var,
             command=self._on_auto_resume,
             **cb_style,
@@ -632,7 +645,7 @@ class HamScanGUI:
 
     def _on_auto_resume(self):
         self.auto_resume_value = bool(self.auto_var.get())
-        self.engine.set_auto_resume(self.auto_resume_value)
+        self.engine.set_auto_resume(self.auto_resume_value, self.auto_resume_secs)
         self._save_state()
 
     def _on_digital(self):
@@ -698,10 +711,19 @@ class HamScanGUI:
         win = tk.Toplevel(self.root)
         win.configure(bg=BG)
         win.title(title)
+        # Avoid two -fullscreen clients in i3: that changes main-window state
+        # when a dialog opens and can crash Tk with BadWindow on close. An
+        # unmanaged overlay covers the same 1280x720 display without letting
+        # the window manager alter either window's fullscreen property.
+        win.geometry("1280x720+0+0")
+        win.transient(self.root)
         try:
-            win.attributes("-fullscreen", True)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.lift()
+            win.focus_force()
         except Exception:
-            win.geometry("1280x720+0+0")
+            pass
         bar = tk.Frame(win, bg=PANEL, height=65)
         bar.pack(fill="x")
         bar.pack_propagate(False)
@@ -714,6 +736,7 @@ class HamScanGUI:
         body = tk.Frame(win, bg=BG)
         body.pack(fill="both", expand=True, padx=16, pady=12)
         win.protocol("WM_DELETE_WINDOW", lambda: self._close_dialog(win))
+        win.bind("<Escape>", lambda _event: self._close_dialog(win))
         return win, body
 
     def _close_dialog(self, win):
@@ -721,12 +744,10 @@ class HamScanGUI:
             win.destroy()
         except Exception:
             pass
-        # i3 supports one fullscreen client per workspace. Creating a
-        # fullscreen Toplevel makes it drop fullscreen on the main window;
-        # restore the intended 1280x720 scanner layout on dialog close.
+        # The dialog is an unmanaged overlay, so main-window fullscreen state
+        # was never changed by i3. Restore focus only after the overlay is gone.
         try:
             self.root.deiconify()
-            self.root.attributes("-fullscreen", True)
             self.root.lift()
             self.root.focus_force()
         except Exception:
@@ -800,7 +821,7 @@ class HamScanGUI:
             for item in entries:
                 listbox.insert(
                     "end",
-                    f"{item['name']:<35} {item['freq']/1e6:10.6f} MHz  {item['mode'].upper():>3}",
+                    f"{'*' if item.get('priority') else ' '} {item['name']:<35} {item['freq']/1e6:10.6f} MHz  {item['mode'].upper():>3}",
                 )
             self._apply_band_styles()
 
@@ -867,12 +888,85 @@ class HamScanGUI:
             self._save_state()
             close()
 
+        def toggle_priority():
+            idx = selected()
+            if idx is None:
+                status.configure(text="Select a channel to mark as a priority.", fg=AMBER)
+                return
+            entries[idx]["priority"] = not entries[idx].get("priority", False)
+            enabled = entries[idx]["priority"]
+            self.engine.replace_favorites(entries)
+            status.configure(
+                text=(
+                    "Priority enabled: this channel will be checked alongside any band scan."
+                    if enabled
+                    else "Priority removed from this channel."
+                ),
+                fg=GREEN if enabled else MUTED,
+            )
+            refresh()
+
+        def export_favs():
+            try:
+                path = self.engine.favorites.export_to(Path.home() / "hamscan-favorites.json")
+                status.configure(text=f"Exported {len(entries)} channels to {path}", fg=GREEN)
+            except Exception as exc:
+                status.configure(text=f"Export failed: {exc}", fg=RED)
+
+        def import_favs():
+            try:
+                count, path = self.engine.favorites.import_merge(Path.home() / "hamscan-favorites.json")
+                refresh()
+                status.configure(text=f"Merged {count} channels from {path}", fg=GREEN)
+            except Exception as exc:
+                status.configure(text=f"Import failed: {exc}", fg=RED)
+
+        def listen_from_form():
+            try:
+                freq = float(freq_var.get().strip()) * 1_000_000.0
+                self.engine.start_manual(freq, mode_var.get())
+                close()
+            except Exception as exc:
+                status.configure(text=f"Could not start manual monitor: {exc}", fg=RED)
+
+        tools = tk.Frame(body, bg=BG)
+        tools.pack(fill="x", pady=(4, 2))
+        for text, callback in (
+            ("Toggle priority", toggle_priority),
+            ("Export JSON", export_favs),
+            ("Import JSON", import_favs),
+        ):
+            self._dialog_button(tools, text, callback).pack(side="left", padx=(0, 8))
+        priority_var = tk.BooleanVar(value=self.priority_enabled_value)
+        priority_check = tk.Checkbutton(
+            tools,
+            text="Check priorities alongside any band scan",
+            variable=priority_var,
+            bg=BG,
+            fg=TEXT,
+            selectcolor=PANEL3,
+            activebackground=BG,
+            activeforeground=TEXT,
+            highlightthickness=0,
+            bd=0,
+            font=self._font(9),
+        )
+        priority_check.pack(side="right", padx=6)
+
+        def toggle_priority_scan():
+            self.priority_enabled_value = bool(priority_var.get())
+            self.engine.set_priority_enabled(self.priority_enabled_value)
+            self._save_state()
+
+        priority_check.configure(command=toggle_priority_scan)
+
         buttons = tk.Frame(body, bg=BG)
         buttons.pack(fill="x", pady=(8, 2))
         for text, callback in (
             ("Add / update", add_from_form),
             ("Remove", remove),
             ("Save active signal", save_active),
+            ("Listen now", listen_from_form),
             ("Restore presets", defaults),
             ("Enable Favs + close", enable_and_close),
             ("Close", close),
@@ -1021,6 +1115,7 @@ class HamScanGUI:
         listbox.bind("<<ListboxSelect>>", show_detail)
         listbox.bind("<Double-Button-1>", lambda _e: self._play_history_clip(selected()))
         win.protocol("WM_DELETE_WINDOW", close)
+        win.bind("<Escape>", lambda _event: close())
         refresh()
 
     def _on_detection(self):
@@ -1115,6 +1210,64 @@ class HamScanGUI:
             accent=ACCENT,
         )
         slider.pack(anchor="w", pady=(0, 10))
+
+        squelch_text = tk.StringVar(
+            value=("Squelch: off" if self.squelch_value <= 0 else f"Squelch (speaker only): {self.squelch_value:.3f} RMS")
+        )
+        tk.Label(panel, textvariable=squelch_text, bg=PANEL, fg=TEXT, font=self._font(10, "bold")).pack(
+            anchor="w", pady=(8, 0)
+        )
+
+        def squelch_changed(value):
+            self.squelch_value = float(value)
+            squelch_text.set("Squelch: off" if self.squelch_value <= 0 else f"Squelch (speaker only): {self.squelch_value:.3f} RMS")
+            self.engine.set_squelch(self.squelch_value)
+            self._save_state()
+
+        HScaleCanvas(
+            panel,
+            width=560,
+            height=24,
+            minv=0.0,
+            maxv=0.05,
+            step=0.001,
+            value=self.squelch_value,
+            command=squelch_changed,
+            bg=PANEL,
+            accent=ACCENT,
+        ).pack(anchor="w")
+        tk.Label(
+            panel,
+            text="Mutes quiet speaker output only; VAD, verification and WAV capture still use raw receiver audio.",
+            bg=PANEL,
+            fg=MUTED,
+            font=self._font(9),
+        ).pack(anchor="w", pady=(0, 6))
+
+        hang_text = tk.StringVar(value=f"Auto-resume after no voice: {self.auto_resume_secs:.0f} s")
+        tk.Label(panel, textvariable=hang_text, bg=PANEL, fg=TEXT, font=self._font(10, "bold")).pack(
+            anchor="w", pady=(6, 0)
+        )
+
+        def hang_changed(value):
+            self.auto_resume_secs = float(value)
+            hang_text.set(f"Auto-resume after no voice: {self.auto_resume_secs:.0f} s")
+            self.engine.set_auto_resume(self.auto_resume_value, self.auto_resume_secs)
+            self._save_state()
+
+        HScaleCanvas(
+            panel,
+            width=560,
+            height=24,
+            minv=2.0,
+            maxv=30.0,
+            step=1.0,
+            value=self.auto_resume_secs,
+            command=hang_changed,
+            bg=PANEL,
+            accent=ACCENT,
+        ).pack(anchor="w", pady=(0, 4))
+
         detail = tk.Label(
             panel,
             text="",
@@ -1338,7 +1491,10 @@ class HamScanGUI:
 
         if state == "listening":
             age = st.get("voice_age")
-            auto = "auto-resume in %.0fs" % max(0.0, 8.0 - age) if (age is not None and self.auto_resume_value) else ""
+            auto = "manual monitor - no auto-resume" if st.get("manual") else (
+                "auto-resume in %.0fs" % max(0.0, self.auto_resume_secs - age)
+                if (age is not None and self.auto_resume_value) else ""
+            )
             self.age_label.configure(text=auto)
         else:
             self.age_label.configure(text="")
@@ -1559,8 +1715,8 @@ class HamScanGUI:
             fill=color if lab == "voice" else AMBER if lab == "digital" else MUTED,
             font=("DejaVu Sans Mono", 11, "bold"),
         )
-        if self.auto_resume_value and st.get("voice_age") is not None:
-            left = max(0.0, 8.0 - float(st.get("voice_age") or 0.0))
+        if self.auto_resume_value and not st.get("manual") and st.get("voice_age") is not None:
+            left = max(0.0, self.auto_resume_secs - float(st.get("voice_age") or 0.0))
             c.create_text(
                 pad_l + 4,
                 pad_t + 8,

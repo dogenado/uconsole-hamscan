@@ -128,6 +128,9 @@ class ScannerEngine:
         self.fast_demod = True
         self.record_audio = True
         self.volume = 0.8
+        self.squelch = 0.0
+        self.priority_enabled = True
+        self._manual_request = None
 
         self._lock = threading.RLock()
         self._log_file = Path.home() / ".config" / "hamscan" / "hamscan.log"
@@ -283,6 +286,7 @@ class ScannerEngine:
         with self._lock:
             self._reject = {k: float("inf") for k in self._permanent_keys}
             self._reject_counts.clear()
+            self._manual_request = None
         self._emit(state="idle", message="Stopped. Press Start Scan to scan again.", level=0.0)
 
     def resume_scan(self):
@@ -338,6 +342,14 @@ class ScannerEngine:
 
     def set_vad_threshold(self, threshold):
         self.voice.set_threshold(threshold)
+
+    def set_priority_enabled(self, enabled):
+        with self._lock:
+            self.priority_enabled = bool(enabled)
+
+    def set_squelch(self, level):
+        with self._lock:
+            self.squelch = max(0.0, min(0.25, float(level)))
 
     def set_fast_demod(self, enabled):
         with self._lock:
@@ -406,6 +418,38 @@ class ScannerEngine:
     def set_volume(self, value):
         with self._lock:
             self.volume = max(0.0, min(1.5, float(value)))
+
+    def start_manual(self, freq, mode="fm"):
+        freq = float(freq)
+        mode = str(mode).lower()
+        if not 24_000_000 <= freq <= 1_766_000_000:
+            raise ValueError("Frequency is outside the R820T2 tuning range")
+        if mode not in ("fm", "wfm", "am", "usb", "lsb"):
+            raise ValueError("Mode must be FM, WFM, AM, USB, or LSB")
+        with self._lock:
+            self._manual_request = (freq, mode)
+            self.scanning.set()
+            self.resume_evt.set()
+            self.sdrpp_evt.clear()
+        self._kill_current_proc()
+        self._emit(
+            state="checking",
+            band="Manual",
+            freq=freq,
+            mode=mode,
+            snr=None,
+            level=0.0,
+            message=f"Tuning {fmt_freq(freq)} MHz ({mode.upper()}) - manual monitor",
+        )
+        self._log(f"Manual monitor: {fmt_freq(freq)} MHz ({mode.upper()})")
+
+    def _monitor_audio(self, x):
+        """Scale playback only; squelch/volume never affect classification."""
+        if self.squelch > 0.0 and len(x):
+            rms = float(np.sqrt(np.mean(x * x)))
+            if rms < self.squelch:
+                return np.zeros_like(x)
+        return x * self.volume if self.volume != 1.0 else x
 
     def retune(self, delta_hz):
         with self._lock:
@@ -547,6 +591,33 @@ class ScannerEngine:
                 lo = max(band["start"], center - USABLE_HALF)
                 hi = min(band["stop"], center + USABLE_HALF)
                 plan.append((band, center, lo, hi))
+
+        if self.priority_enabled:
+            priority = [e for e in self.favorites.entries if e.get("priority")]
+            if priority:
+                pband = dict(BAND_BY_ID["favorites"])
+                pband["id"] = "priority"
+                pband["name"] = "Priority"
+                pband["summary"] = f"{len(priority)} priority channel(s)"
+                pband["channels"] = [(float(e["freq"]), [e["mode"]]) for e in priority]
+                slots = [
+                    (pband, float(e["freq"]), float(e["freq"]) - 15_000.0, float(e["freq"]) + 15_000.0)
+                    for e in priority
+                ]
+                if not plan:
+                    return slots
+                # Inject every ten ordinary chunks (~3 s at the current dwell,
+                # with longer gaps only while candidates are being verified).
+                # A final injection also runs when there are fewer than ten
+                # ordinary chunks so small/favorites-only scans still work.
+                out = []
+                for i, chunk in enumerate(plan):
+                    out.append(chunk)
+                    if (i + 1) % 10 == 0:
+                        out.extend(slots)
+                if len(plan) % 10:
+                    out.extend(slots)
+                return out
         return plan
 
     def _modes_for_candidate(self, band, freq, width):
@@ -617,10 +688,7 @@ class ScannerEngine:
     def _play_audio_bytes(self, raw):
         if not raw:
             return
-        x = s16_to_float(raw)
-        if self.volume != 1.0:
-            x = x * self.volume
-        self.audio.write(float_to_s16_bytes(x))
+        self.audio.write(float_to_s16_bytes(self._monitor_audio(s16_to_float(raw))))
 
     def _classify(self, audio, sr=AUDIO_SR):
         if getattr(self, "voice", None) is not None:
@@ -682,6 +750,34 @@ class ScannerEngine:
             else:
                 self._emit(state="idle", message="Ready. Press Start Scan.", level=0.0)
             return
+        if self._manual_request and self.scanning.is_set():
+            with self._lock:
+                request = self._manual_request
+                self._manual_request = None
+            if request:
+                # The resume flag interrupted the previous listener. It must
+                # not immediately abort the newly dispatched manual listener.
+                self.resume_evt.clear()
+                freq, mode = request
+                proc = self._start_rtl_fm(freq, mode)
+                if proc is None:
+                    self.scanning.clear()
+                    self._emit(state="error", message="Could not open the demodulator for manual monitor.")
+                    return
+                band = {"id": "manual", "name": "Manual", "summary": "manual monitor"}
+                self._listen_loop(
+                    proc,
+                    band,
+                    freq,
+                    0.0,
+                    mode,
+                    freq,
+                    "manual",
+                    {"rms_raw": 0.0},
+                    manual=True,
+                )
+            return
+
         if not self.scanning.is_set():
             # Do not hold the dongle while idle: SDR++ Brown or another SDR
             # application should be able to open it after Stop Scan.
@@ -835,6 +931,7 @@ class ScannerEngine:
         peaks = [(float(f), float(s)) for f, s, _w in cands]
         self._emit(
             state="scanning",
+            manual=False,
             band=band["name"],
             freq=center,
             mode=None,
@@ -896,7 +993,7 @@ class ScannerEngine:
             if proc is None:
                 continue
             audio = self._read_audio(proc, VERIFY_SECONDS, play=self.live_audio)
-            if not self.running or not self.scanning.is_set():
+            if not self.running or not self.scanning.is_set() or getattr(self, "_manual_request", None):
                 self._stop_proc(proc)
                 return "stopped"
             if getattr(proc, "error", None):
@@ -924,7 +1021,7 @@ class ScannerEngine:
                 # discard a real signal.
                 self._emit(message=f"Confirming {fmt_freq(freq)} MHz ({mode.upper()})...")
                 confirm_raw = self._read_audio(proc, VERIFY_SECONDS, play=self.live_audio)
-                if not self.running or not self.scanning.is_set():
+                if not self.running or not self.scanning.is_set() or getattr(self, "_manual_request", None):
                     self._stop_proc(proc)
                     return "stopped"
                 if len(confirm_raw) >= int(AUDIO_SR * 2 * VERIFY_SECONDS * 0.7):
@@ -1001,6 +1098,7 @@ class ScannerEngine:
         label,
         metrics,
         history_event=None,
+        manual=False,
     ):
         hit_started = time.time()
         hit_entry = None
@@ -1031,6 +1129,7 @@ class ScannerEngine:
             self._log("Audio output FAILED to start - check PipeWire/speaker volume.")
         self._emit(
             state="listening",
+            manual=manual,
             band=band["name"],
             freq=tune_hz,
             mode=mode,
@@ -1105,7 +1204,7 @@ class ScannerEngine:
                     # Classification and auto-resume must use receiver level,
                     # not the user's monitor volume. Muting the speaker must
                     # not make a real voice signal look like silence.
-                    x_play = x * self.volume if self.volume != 1.0 else x
+                    x_play = self._monitor_audio(x)
                     self.audio.write(float_to_s16_bytes(x_play))
                     last_level = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
                     ring_blocks.append(x.astype(np.float32))
@@ -1131,7 +1230,7 @@ class ScannerEngine:
                         buf = buf[-max_samples:]
                     classify_future = self._executor.submit(self._classify, buf)
                 voice_age = now - last_voice
-                if self.auto_resume and voice_age > self.auto_resume_secs:
+                if (not manual) and self.auto_resume and voice_age > self.auto_resume_secs:
                     self._log(f"No voice for {self.auto_resume_secs:.0f}s - resuming scan.")
                     result = "auto"
                     break
