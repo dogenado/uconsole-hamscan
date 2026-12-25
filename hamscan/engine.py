@@ -17,6 +17,7 @@ from bands import BAND_BY_ID, BANDS, modes_for_freq
 from dsp import classify_audio, float_to_s16_bytes, s16_to_float
 from rtlsdr import RtlSdr, RtlSdrError, capture_spectrum, chunk_centers, find_candidates
 from sdrpp_launch import launch_sdrpp, sdrpp_running
+from storage import ClipWriter, FavoritesStore, HistoryStore, LockoutStore
 
 AUDIO_SR = 48000
 FRAME_BYTES = 1920  # 20 ms of mono s16le
@@ -27,6 +28,8 @@ DEFAULT_THRESHOLD_DB = 8.0
 VERIFY_SECONDS = 1.2
 AUTO_RESUME_SECONDS = 8.0
 REJECT_SECONDS = 900.0
+RETRY_SILENCE_SECONDS = 90.0
+RETRY_NOISE_SECONDS = 300.0
 RESUME_REJECT_SECONDS = 120.0
 
 
@@ -119,6 +122,7 @@ class ScannerEngine:
         self.auto_resume_secs = AUTO_RESUME_SECONDS
         self.stop_on_digital = False
         self.live_audio = True
+        self.record_audio = True
         self.volume = 0.8
 
         self._lock = threading.RLock()
@@ -134,9 +138,15 @@ class ScannerEngine:
         self._current_proc = None
         self._dev = None
         self.audio = AudioSink(self._log)
+        self.history = HistoryStore()
+        self.favorites = FavoritesStore()
+        self.lockouts = LockoutStore()
         self._sdrpp_proc = None
         self._pending_sdrpp = None
+        self._reject_counts = {}
+        self._permanent_keys = set()
         self._reject = {}
+        self._load_lockouts()
         self.comb_params = None
         self.comb_checked = False
         self._comb_file = Path.home() / ".config" / "hamscan" / "spurs.json"
@@ -258,7 +268,11 @@ class ScannerEngine:
         self.sdrpp_evt.clear()
         self._kill_current_proc()
         self.audio.stop()
-        self._reject.clear()
+        # Stop -> Start retries timed failures promptly, but explicit permanent
+        # lockouts survive so the same known bad channel is not reacquired.
+        with self._lock:
+            self._reject = {k: float("inf") for k in self._permanent_keys}
+            self._reject_counts.clear()
         self._emit(state="idle", message="Stopped. Press Start Scan to scan again.", level=0.0)
 
     def resume_scan(self):
@@ -300,6 +314,49 @@ class ScannerEngine:
         with self._lock:
             self.live_audio = bool(enabled)
         self._log(f"Live audio while scanning: {'ON' if enabled else 'OFF'}")
+
+    def set_record_audio(self, enabled):
+        with self._lock:
+            self.record_audio = bool(enabled)
+
+    def add_favorite(self, name, freq, mode="fm"):
+        with self._lock:
+            entry = self.favorites.add(name, freq, mode)
+        self._log(f"Saved favorite: {entry['name']} at {fmt_freq(freq)} MHz ({mode.upper()})")
+        return entry
+
+    def replace_favorites(self, entries):
+        with self._lock:
+            result = self.favorites.replace_all(entries)
+        return result
+
+    def restore_favorite_defaults(self):
+        with self._lock:
+            self.favorites.restore_defaults()
+        self._log("Restored default favorite channels.")
+
+    def lockout_frequency(self, freq, label="manual lockout"):
+        freq = float(freq)
+        with self._lock:
+            entry = self.lockouts.add(freq, label)
+            key = int(round(freq / 500.0)) * 500
+            self._permanent_keys.add(key)
+            self._reject[key] = float("inf")
+        self._log(f"Locked out {fmt_freq(freq)} MHz: {label}")
+        return entry
+
+    def clear_rejects(self, include_permanent=False):
+        with self._lock:
+            self._reject_counts.clear()
+            if include_permanent:
+                self.lockouts.clear()
+                self._permanent_keys.clear()
+            self._reject = {k: float("inf") for k in self._permanent_keys}
+        self._log(
+            "Cleared all timed and permanent lockouts."
+            if include_permanent
+            else "Cleared timed skip cache (permanent lockouts kept)."
+        )
 
     def set_ppm(self, value):
         value = int(max(-100, min(100, round(float(value)))))
@@ -382,19 +439,54 @@ class ScannerEngine:
                 pass
             self._dev = None
 
+    def _freq_key(self, freq):
+        return int(round(freq / 500.0)) * 500
+
+    def _load_lockouts(self):
+        with self._lock:
+            for item in self.lockouts.entries:
+                key = self._freq_key(item["freq"])
+                self._permanent_keys.add(key)
+                self._reject[key] = float("inf")
+
     def _is_rejected(self, freq):
         now = time.time()
-        for f, until in list(self._reject.items()):
-            if until <= now:
-                self._reject.pop(f, None)
-        for f, until in self._reject.items():
-            if abs(freq - f) <= 4500.0:
-                return True
+        with self._lock:
+            for f, until in list(self._reject.items()):
+                if until <= now:
+                    self._reject.pop(f, None)
+            for f, until in self._reject.items():
+                if until > now and abs(freq - f) <= 4500.0:
+                    return True
         return False
 
-    def _reject_freq(self, freq, ttl):
-        key = int(round(freq / 500.0)) * 500
-        self._reject[key] = time.time() + ttl
+    def _reject_freq(self, freq, ttl=None, reason=None):
+        """Adaptive retry backoff: silence is transient, stable noise is not.
+
+        ``ttl`` is an explicit override used after a listened signal ends.
+        Consecutive failures at the same channel back off exponentially up to
+        the normal 15-minute ceiling instead of suppressing every intermittent
+        signal for the same fixed interval.
+        """
+        key = self._freq_key(freq)
+        now = time.time()
+        if ttl is None:
+            text = str(reason or "").lower()
+            if "short audio" in text or "no audio" in text:
+                base = 45.0
+            elif "silence" in text or "not confirmed" in text:
+                base = RETRY_SILENCE_SECONDS
+            elif "noise" in text:
+                base = RETRY_NOISE_SECONDS
+            else:
+                base = REJECT_SECONDS
+            with self._lock:
+                count = self._reject_counts.get(key, 0) + 1
+                self._reject_counts[key] = count
+            ttl = min(REJECT_SECONDS, base * (2.0 ** min(count - 1, 6)))
+        with self._lock:
+            if key not in self._permanent_keys:
+                self._reject[key] = now + float(ttl)
 
     def _is_comb_spur(self, freq, width):
         if width >= 10_000 or not self.comb_params:
@@ -706,6 +798,22 @@ class ScannerEngine:
             message=f"Scanning {band['name']} band ({band['summary']}) - {fmt_freq(center)} MHz  ·  pass {self.pass_num + 1}",
         )
 
+    def _record_candidate(self, band, freq, mode, snr, label, pcm, metrics):
+        if not self.history:
+            return None
+        try:
+            return self.history.add_candidate(
+                band["name"],
+                float(freq),
+                mode,
+                snr,
+                label,
+                pcm=pcm if self.record_audio else None,
+                metrics=metrics,
+            )
+        except Exception:
+            return None
+
     def _verify_and_listen(self, band, freq, snr, width):
         modes = self._modes_for_candidate(band, freq, width)
         self._pass_checks += 1
@@ -741,6 +849,8 @@ class ScannerEngine:
             x = s16_to_float(audio)
             label, metrics = classify_audio(x)
             last_label = label
+            history_pcm = audio
+            history_metrics = metrics
             accepts_first = label == "voice" or (label == "digital" and self.stop_on_digital)
             if accepts_first:
                 # A single burst/noise transient can look voice-like for one
@@ -764,18 +874,42 @@ class ScannerEngine:
                     accepts_combined = combined_label == "voice" or (
                         combined_label == "digital" and self.stop_on_digital
                     )
+                    history_pcm = audio + confirm_raw
+                    history_metrics = (
+                        confirm_metrics if accepts_confirm else combined_metrics
+                    )
                     if accepts_confirm or accepts_combined:
-                        use_metrics = confirm_metrics if accepts_confirm else combined_metrics
+                        use_metrics = history_metrics
+                        event = self._record_candidate(
+                            band,
+                            tune_hz,
+                            mode,
+                            snr,
+                            f"{label} (confirmed)",
+                            history_pcm,
+                            history_metrics,
+                        )
                         return self._listen_loop(
-                            proc, band, freq, snr, mode, tune_hz, label, use_metrics
+                            proc,
+                            band,
+                            freq,
+                            snr,
+                            mode,
+                            tune_hz,
+                            label,
+                            use_metrics,
+                            history_event=event,
                         )
                     last_label = f"{label} not confirmed ({confirm_label}/{combined_label})"
                 else:
                     last_label = f"{label} not confirmed (short audio)"
+            self._record_candidate(
+                band, tune_hz, mode, snr, last_label, history_pcm, history_metrics
+            )
             self._stop_proc(proc)
         if self.live_audio:
             self.audio.stop()
-        self._reject_freq(freq, REJECT_SECONDS)
+        self._reject_freq(freq, reason=last_label)
         self._log(
             f"Checked {fmt_freq(freq)} MHz [{'/'.join(m.upper() for m in modes)}] "
             f"SNR {snr:.1f} dB -> no voice ({last_label})",
@@ -791,7 +925,35 @@ class ScannerEngine:
             )
         return "failed"
 
-    def _listen_loop(self, proc, band, freq, snr, mode, tune_hz, label, metrics):
+    def _listen_loop(
+        self,
+        proc,
+        band,
+        freq,
+        snr,
+        mode,
+        tune_hz,
+        label,
+        metrics,
+        history_event=None,
+    ):
+        hit_started = time.time()
+        hit_entry = None
+        clip_writer = ClipWriter(None)
+        if self.history:
+            history_event = history_event or {}
+            wav_path = history_event.get("wav") if self.record_audio else None
+            hit_entry = self.history.start_hit(
+                band["name"],
+                float(tune_hz),
+                mode,
+                snr,
+                label,
+                wav=wav_path,
+                candidate=history_event.get("id"),
+            )
+            if self.record_audio:
+                clip_writer = ClipWriter(wav_path)
         audio_ok = self.audio.start()
         self._log(
             f"Signal: {fmt_freq(tune_hz)} MHz ({band['name']}, {mode.upper()}) "
@@ -872,6 +1034,7 @@ class ScannerEngine:
                     raw_chunk = pending[:FRAME_BYTES]
                     pending = pending[FRAME_BYTES:]
                     x = s16_to_float(raw_chunk)
+                    clip_writer.write(raw_chunk)
                     # Classification and auto-resume must use receiver level,
                     # not the user's monitor volume. Muting the speaker must
                     # not make a real voice signal look like silence.
@@ -908,6 +1071,9 @@ class ScannerEngine:
                 )
         self._stop_proc(proc)
         self.audio.stop()
+        clip_writer.close()
+        if self.history and hit_entry:
+            self.history.end_hit(hit_entry.get("id"), time.time() - hit_started)
         self._reject_freq(freq, RESUME_REJECT_SECONDS)
         if result == "sdrpp":
             return "sdrpp"

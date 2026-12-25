@@ -131,6 +131,16 @@ BANDS = [
         "segments": [],
         "default": False,
     },
+    {
+        "id": "favorites",
+        "name": "Favs",
+        "start": 24_000_000,
+        "stop": 1_766_000_000,
+        "summary": "saved channels",
+        "channels": [],  # populated from favorites.json by FavoritesStore
+        "segments": [],
+        "default": False,
+    },
     # Hidden band used only by the automated/live smoke test on broadcast FM
     {
         "id": "fm_broadcast",

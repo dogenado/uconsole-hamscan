@@ -5,6 +5,7 @@ import queue
 import threading
 import time
 import tkinter as tk
+import wave
 from collections import deque
 from pathlib import Path
 from tkinter import font as tkfont
@@ -14,6 +15,7 @@ import numpy as np
 from audio_sink import AudioSink
 from bands import BANDS
 from engine import DEFAULT_THRESHOLD_DB, ScannerEngine, fmt_freq
+from storage import MODES
 
 BG = "#080c11"
 PANEL = "#111821"
@@ -119,9 +121,12 @@ class HamScanGUI:
         self.engine.set_auto_resume(self.auto_resume_value)
         self.engine.set_stop_on_digital(self.digital_value)
         self.engine.set_live_audio(self.live_audio_value)
+        self.engine.set_record_audio(self.record_audio_value)
         self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
+        self._replay_sink = None
+        self._replay_stop = False
         self._build_ui()
         self._apply_band_styles()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -143,6 +148,7 @@ class HamScanGUI:
         self.auto_resume_value = True
         self.digital_value = False
         self.live_audio_value = True
+        self.record_audio_value = True
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -156,6 +162,7 @@ class HamScanGUI:
                 self.auto_resume_value = bool(data.get("auto_resume", self.auto_resume_value))
                 self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
                 self.live_audio_value = bool(data.get("live_audio", self.live_audio_value))
+                self.record_audio_value = bool(data.get("record_audio", self.record_audio_value))
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
@@ -173,6 +180,7 @@ class HamScanGUI:
                 "auto_resume": self.auto_resume_value,
                 "stop_on_digital": self.digital_value,
                 "live_audio": self.live_audio_value,
+                "record_audio": self.record_audio_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -264,7 +272,7 @@ class HamScanGUI:
         bands_frame.pack(fill="x", padx=10, pady=(0, 2))
         self.band_buttons = {}
         for b in self.visible_bands:
-            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=29)
+            row = tk.Frame(bands_frame, bg=PANEL2, highlightthickness=1, highlightbackground=BORDER, height=27)
             row.pack(fill="x", pady=1)
             row.pack_propagate(False)
             btn = tk.Button(
@@ -339,6 +347,7 @@ class HamScanGUI:
         self.auto_var = tk.BooleanVar(value=self.auto_resume_value)
         self.digital_var = tk.BooleanVar(value=self.digital_value)
         self.live_var = tk.BooleanVar(value=self.live_audio_value)
+        self.record_var = tk.BooleanVar(value=self.record_audio_value)
         cb_style = dict(
             bg=PANEL,
             fg=TEXT,
@@ -364,13 +373,22 @@ class HamScanGUI:
             command=self._on_auto_resume,
             **cb_style,
         ).pack(fill="x")
+        orow = tk.Frame(opts, bg=PANEL)
+        orow.pack(fill="x")
         tk.Checkbutton(
-            opts,
-            text="Also stop on digital signals",
+            orow,
+            text="Stop on digital",
             variable=self.digital_var,
             command=self._on_digital,
             **cb_style,
-        ).pack(fill="x")
+        ).pack(side="left")
+        tk.Checkbutton(
+            orow,
+            text="Record clips + history",
+            variable=self.record_var,
+            command=self._on_record,
+            **cb_style,
+        ).pack(side="right")
 
         prow = tk.Frame(opts, bg=PANEL)
         prow.pack(fill="x", pady=(4, 0))
@@ -396,21 +414,28 @@ class HamScanGUI:
         )
         self.ppm_label.pack(side="right")
 
-        tk.Button(
-            left,
-            text="Test Audio (beep)",
-            command=self._on_test_audio,
-            bg=PANEL2,
-            fg=TEXT,
-            activebackground=PANEL3,
-            activeforeground=TEXT,
-            font=f_smallb,
-            relief="flat",
-            bd=0,
-            padx=12,
-            pady=5,
-            cursor="hand2",
-        ).pack(anchor="w", padx=12, pady=(8, 0))
+        utility = tk.Frame(left, bg=PANEL)
+        utility.pack(anchor="w", padx=12, pady=(8, 0))
+        for text, cmd in (
+            ("Favorites", self._on_favorites),
+            ("History / clips", self._on_history),
+            ("Test beep", self._on_test_audio),
+        ):
+            tk.Button(
+                utility,
+                text=text,
+                command=cmd,
+                bg=PANEL2,
+                fg=TEXT,
+                activebackground=PANEL3,
+                activeforeground=TEXT,
+                font=f_smallb,
+                relief="flat",
+                bd=0,
+                padx=10,
+                pady=5,
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 6))
 
         tk.Label(
             left,
@@ -533,12 +558,15 @@ class HamScanGUI:
             rng = "162.400–162.550"
         elif band["id"] == "emergency":
             rng = "5 ch"
+        elif band["id"] == "favorites":
+            rng = f"{len(band.get('channels', []))} ch"
         summary = {
             "70cm": "FM / SSB / dig",
             "33cm": "FM / digital (US)",
             "23cm": "FM / SSB / dig",
             "weather": "NOAA WX (US)",
             "emergency": "CB9/Air/Sea/GMRS",
+            "favorites": "saved channels",
         }.get(band["id"], band["summary"])
         return f"{mark}  {band['name']:<7} {rng:>15}  {summary}"
 
@@ -577,6 +605,11 @@ class HamScanGUI:
         self.threshold_value = float(val)
         self.thresh_label.configure(text=f"{self.threshold_value:.1f} dB")
         self.engine.set_threshold(self.threshold_value)
+        self._save_state()
+
+    def _on_record(self):
+        self.record_audio_value = bool(self.record_var.get())
+        self.engine.set_record_audio(self.record_audio_value)
         self._save_state()
 
     def _on_live_audio(self):
@@ -629,6 +662,397 @@ class HamScanGUI:
         except Exception as exc:
             self.engine._log(f"Test audio error: {exc}")
 
+    # ---------------- favorites / history dialogs ----------------
+
+    def _dialog_button(self, parent, text, command, color=PANEL2, fg=TEXT):
+        return tk.Button(
+            parent,
+            text=text,
+            command=command,
+            bg=color,
+            fg=fg,
+            activebackground=PANEL3,
+            activeforeground=TEXT,
+            font=self._font(10, "bold"),
+            relief="flat",
+            bd=0,
+            padx=12,
+            pady=6,
+            cursor="hand2",
+        )
+
+    def _new_dialog(self, title, subtitle):
+        win = tk.Toplevel(self.root)
+        win.configure(bg=BG)
+        win.title(title)
+        try:
+            win.attributes("-fullscreen", True)
+        except Exception:
+            win.geometry("1280x720+0+0")
+        bar = tk.Frame(win, bg=PANEL, height=65)
+        bar.pack(fill="x")
+        bar.pack_propagate(False)
+        tk.Label(bar, text=title, bg=PANEL, fg=TEXT, font=self._font(20, "bold")).pack(
+            side="left", padx=18
+        )
+        tk.Label(bar, text=subtitle, bg=PANEL, fg=MUTED, font=self._font(10)).pack(
+            side="left", padx=10
+        )
+        body = tk.Frame(win, bg=BG)
+        body.pack(fill="both", expand=True, padx=16, pady=12)
+        win.protocol("WM_DELETE_WINDOW", lambda: self._close_dialog(win))
+        return win, body
+
+    def _close_dialog(self, win):
+        try:
+            win.destroy()
+        except Exception:
+            pass
+        # i3 supports one fullscreen client per workspace. Creating a
+        # fullscreen Toplevel makes it drop fullscreen on the main window;
+        # restore the intended 1280x720 scanner layout on dialog close.
+        try:
+            self.root.deiconify()
+            self.root.attributes("-fullscreen", True)
+            self.root.lift()
+            self.root.focus_force()
+        except Exception:
+            pass
+
+    def _on_favorites(self):
+        win, body = self._new_dialog(
+            "FAVORITES", "Saved memories · enable the Favs band to scan them"
+        )
+        entries = []
+        listbox = tk.Listbox(
+            body,
+            bg=PANEL,
+            fg=TEXT,
+            selectbackground=GREEN_DARK,
+            selectforeground=TEXT,
+            font=self._font(11),
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            activestyle="none",
+        )
+        listbox.pack(fill="both", expand=True, padx=2, pady=(2, 8))
+
+        form = tk.Frame(body, bg=PANEL)
+        form.pack(fill="x", padx=2, pady=4)
+        name_var = tk.StringVar(value="2m calling (local)")
+        freq_var = tk.StringVar(value="146.520000")
+        mode_var = tk.StringVar(value="fm")
+        entry_style = dict(
+            bg=PANEL2,
+            fg=TEXT,
+            insertbackground=TEXT,
+            font=self._font(11),
+            relief="flat",
+            bd=5,
+        )
+        for col, (title, var, width) in enumerate(
+            (("Name", name_var, 29), ("Frequency (MHz)", freq_var, 17))
+        ):
+            tk.Label(form, text=title, bg=PANEL, fg=MUTED, font=self._font(9)).grid(
+                row=0, column=col, sticky="w", padx=8, pady=(7, 0)
+            )
+            tk.Entry(form, textvariable=var, width=width, **entry_style).grid(
+                row=1, column=col, sticky="w", padx=8, pady=(0, 8)
+            )
+        tk.Label(form, text="Mode", bg=PANEL, fg=MUTED, font=self._font(9)).grid(
+            row=0, column=2, sticky="w", padx=8
+        )
+        mode_menu = tk.OptionMenu(form, mode_var, *MODES)
+        mode_menu.configure(
+            bg=PANEL2,
+            fg=TEXT,
+            activebackground=PANEL3,
+            activeforeground=TEXT,
+            font=self._font(10, "bold"),
+            relief="flat",
+            bd=0,
+            width=5,
+            highlightthickness=0,
+        )
+        mode_menu.grid(row=1, column=2, sticky="w", padx=8, pady=(0, 8))
+        status = tk.Label(body, text="", bg=BG, fg=MUTED, font=self._font(9), anchor="w")
+        status.pack(fill="x", padx=4, pady=2)
+
+        def refresh():
+            nonlocal entries
+            entries = list(self.engine.favorites.entries)
+            listbox.delete(0, "end")
+            for item in entries:
+                listbox.insert(
+                    "end",
+                    f"{item['name']:<35} {item['freq']/1e6:10.6f} MHz  {item['mode'].upper():>3}",
+                )
+            self._apply_band_styles()
+
+        def selected():
+            sel = listbox.curselection()
+            return int(sel[0]) if sel else None
+
+        def on_select(_event=None):
+            idx = selected()
+            if idx is not None and idx < len(entries):
+                item = entries[idx]
+                name_var.set(item["name"])
+                freq_var.set(f"{item['freq']/1e6:.6f}")
+                mode_var.set(item["mode"])
+
+        def add_from_form():
+            try:
+                freq = float(freq_var.get().strip()) * 1_000_000.0
+                item = self.engine.add_favorite(name_var.get(), freq, mode_var.get())
+                status.configure(
+                    text=f"Saved {item['name']} · {item['freq']/1e6:.6f} MHz {item['mode'].upper()}",
+                    fg=GREEN,
+                )
+                refresh()
+            except Exception as exc:
+                status.configure(text=f"Could not save favorite: {exc}", fg=RED)
+
+        def save_active():
+            st = self.status
+            if st.get("state") not in ("listening", "checking") or not st.get("freq"):
+                status.configure(text="Start listening or checking a signal first.", fg=AMBER)
+                return
+            name = f"{st.get('band') or 'Saved'} {st['freq']/1e6:.6f} MHz"
+            try:
+                self.engine.add_favorite(name, st["freq"], st.get("mode") or "fm")
+                status.configure(text="Active signal saved to Favorites.", fg=GREEN)
+                refresh()
+            except Exception as exc:
+                status.configure(text=f"Could not save favorite: {exc}", fg=RED)
+
+        def remove():
+            idx = selected()
+            if idx is None:
+                status.configure(text="Select a channel to remove.", fg=AMBER)
+                return
+            name = entries[idx]["name"]
+            remaining = [item for i, item in enumerate(entries) if i != idx]
+            self.engine.replace_favorites(remaining)
+            status.configure(text=f"Removed {name}.", fg=MUTED)
+            refresh()
+
+        def defaults():
+            self.engine.restore_favorite_defaults()
+            status.configure(text="Restored NOAA, service, calling and emergency presets.", fg=GREEN)
+            refresh()
+
+        def close():
+            self._close_dialog(win)
+
+        def enable_and_close():
+            self.band_enabled.add("favorites")
+            self.engine.set_bands(self.band_enabled)
+            self._apply_band_styles()
+            self._save_state()
+            close()
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=(8, 2))
+        for text, callback in (
+            ("Add / update", add_from_form),
+            ("Remove", remove),
+            ("Save active signal", save_active),
+            ("Restore presets", defaults),
+            ("Enable Favs + close", enable_and_close),
+            ("Close", close),
+        ):
+            self._dialog_button(
+                buttons, text, callback, GREEN_DARK if text == "Add / update" else PANEL2
+            ).pack(side="left", padx=(0, 8))
+        listbox.bind("<<ListboxSelect>>", on_select)
+        listbox.bind("<Delete>", lambda _e: remove())
+        refresh()
+
+    def _save_current_favorite(self):
+        st = self.status
+        if st.get("state") != "listening" or not st.get("freq"):
+            return
+        name = f"{st.get('band') or 'Saved'} {st['freq']/1e6:.6f} MHz"
+        try:
+            self.engine.add_favorite(name, st["freq"], st.get("mode") or "fm")
+            self._apply_band_styles()
+            self._append_log(f"Favorite saved: {name}")
+        except Exception as exc:
+            self._append_log(f"Favorite save failed: {exc}", "warn")
+
+    def _lockout_current(self):
+        st = self.status
+        if st.get("state") != "listening" or not st.get("freq"):
+            return
+        self.engine.lockout_frequency(st["freq"], "manual skip from listening")
+        self.engine.resume_scan()
+
+    def _history_row(self, item):
+        stamp = time.strftime("%H:%M:%S", time.localtime(item.get("ts", time.time())))
+        kind = "HIT " if item.get("kind") == "hit" else "chk "
+        wav = "WAV" if item.get("wav") else "---"
+        duration = f" {float(item.get('duration', 0.0)):5.1f}s" if item.get("kind") == "hit" else "       "
+        return (
+            f"{stamp} {kind}{fmt_freq(item.get('freq'))} {str(item.get('mode', '')).upper():<4}"
+            f" {float(item.get('snr', 0.0)):5.1f}dB{duration} {wav} {item.get('label', '')}"
+        )
+
+    def _on_history(self):
+        win, body = self._new_dialog(
+            "HISTORY & CLIPS", "Newest first · oldest WAVs removed above 64 MiB"
+        )
+        items = []
+        listbox = tk.Listbox(
+            body,
+            bg=PANEL,
+            fg=TEXT,
+            selectbackground=GREEN_DARK,
+            selectforeground=TEXT,
+            font=self._font(10),
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=BORDER,
+            activestyle="none",
+        )
+        listbox.pack(fill="both", expand=True, padx=2, pady=(2, 8))
+        detail = tk.Label(
+            body,
+            text="Select an entry.",
+            bg=BG,
+            fg=MUTED,
+            font=self._font(9),
+            justify="left",
+            anchor="w",
+            wraplength=1190,
+        )
+        detail.pack(fill="x", padx=4, pady=4)
+
+        def refresh():
+            nonlocal items
+            items = list(reversed(self.engine.history.list_history(400)))
+            listbox.delete(0, "end")
+            if not items:
+                listbox.insert("end", "No checks or hits recorded yet. Start Scan to collect history.")
+            for item in items:
+                listbox.insert("end", self._history_row(item))
+
+        def selected():
+            sel = listbox.curselection()
+            if not sel or not items:
+                return None
+            idx = int(sel[0])
+            return items[idx] if idx < len(items) else None
+
+        def show_detail(_event=None):
+            item = selected()
+            if not item:
+                return
+            wav = item.get("wav") or "no audio clip"
+            extra = (
+                f" · listening {float(item.get('duration', 0.0)):.1f} s"
+                if item.get("kind") == "hit"
+                else ""
+            )
+            detail.configure(
+                text=(
+                    f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(item.get('ts', time.time())))}"
+                    f" · {item.get('band', '')} · {item.get('mode', '').upper()}"
+                    f" · SNR {float(item.get('snr', 0.0)):.1f} dB{extra}\n{wav}"
+                )
+            )
+
+        def add_favorite():
+            item = selected()
+            if not item:
+                detail.configure(text="Select a history entry first.")
+                return
+            try:
+                self.engine.add_favorite(
+                    f"{item.get('band') or 'Saved'} {item['freq']/1e6:.6f} MHz",
+                    item["freq"],
+                    item.get("mode") or "fm",
+                )
+                detail.configure(text="Added this frequency to Favorites.", fg=GREEN)
+                self._apply_band_styles()
+            except Exception as exc:
+                detail.configure(text=f"Could not save favorite: {exc}", fg=RED)
+
+        def lockout():
+            item = selected()
+            if not item:
+                return
+            self.engine.lockout_frequency(item["freq"], "manual skip from history")
+            detail.configure(text="Permanently locked out this frequency.", fg=AMBER)
+
+        def close():
+            self._stop_replay()
+            self._close_dialog(win)
+
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=(8, 2))
+        for text, callback in (
+            ("Replay clip", lambda: self._play_history_clip(selected())),
+            ("+ Favorite", add_favorite),
+            ("Permanent lockout", lockout),
+            ("Clear timed skips", lambda: self.engine.clear_rejects(False)),
+            ("Clear ALL lockouts", lambda: self.engine.clear_rejects(True)),
+            ("Refresh", refresh),
+            ("Close", close),
+        ):
+            self._dialog_button(buttons, text, callback).pack(side="left", padx=(0, 8))
+        listbox.bind("<<ListboxSelect>>", show_detail)
+        listbox.bind("<Double-Button-1>", lambda _e: self._play_history_clip(selected()))
+        win.protocol("WM_DELETE_WINDOW", close)
+        refresh()
+
+    def _play_history_clip(self, item):
+        if not item:
+            return
+        path = item.get("wav")
+        if not path or not Path(path).is_file():
+            self._append_log("No saved clip for that entry (recording off, or quota cleanup removed it).")
+            return
+        self._stop_replay()
+        self._replay_stop = False
+
+        def worker():
+            sink = AudioSink(log=self.engine._log)
+            self._replay_sink = sink
+            if not sink.start():
+                self.engine._log("Clip replay failed to open the audio sink.")
+                return
+            try:
+                with wave.open(str(path), "rb") as wav:
+                    while not self._replay_stop:
+                        raw = wav.readframes(960)
+                        if not raw:
+                            break
+                        if self.volume_percent != 100:
+                            x = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+                            x = np.clip(x * (self.volume_percent / 100.0), -1.0, 1.0)
+                            raw = (x * 32767.0).astype("<i2").tobytes()
+                        sink.write(raw)
+                self.engine._log(f"Replayed clip: {Path(path).name}")
+            except Exception as exc:
+                self.engine._log(f"Clip replay failed: {exc}")
+            finally:
+                sink.stop()
+                if self._replay_sink is sink:
+                    self._replay_sink = None
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _stop_replay(self):
+        self._replay_stop = True
+        sink = self._replay_sink
+        self._replay_sink = None
+        if sink:
+            sink.stop()
+
     def _on_start(self):
         if not self.band_enabled:
             self._append_log("Select at least one band first.", "warn")
@@ -659,6 +1083,7 @@ class HamScanGUI:
         self.engine.close_sdrpp()
 
     def on_close(self):
+        self._stop_replay()
         self._save_state()
         try:
             self.engine.shutdown()
@@ -820,6 +1245,12 @@ class HamScanGUI:
                 side="left", padx=(8, 0), fill="y"
             )
             btn(self.action_frame, "+1k", lambda: self.engine.retune(1000), PANEL2, TEXT, padx=8, pady=8, font=f_btn).pack(
+                side="left", padx=(4, 0), fill="y"
+            )
+            btn(self.action_frame, "+ Fav", self._save_current_favorite, GREEN_DARK, TEXT, padx=6, pady=8, font=f_btn).pack(
+                side="left", padx=(6, 0), fill="y"
+            )
+            btn(self.action_frame, "Lockout", self._lockout_current, PANEL2, TEXT, padx=6, pady=8, font=f_btn).pack(
                 side="left", padx=(4, 0), fill="y"
             )
         elif state == "sdrpp":

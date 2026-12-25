@@ -3,6 +3,7 @@
 import os
 import sys
 import threading
+import time
 
 import numpy as np
 
@@ -31,6 +32,11 @@ def fake_engine(readings):
     e._pass_checks = 0
     e._dev = None
     e._sdrpp_proc = None
+    e._lock = threading.RLock()
+    e.history = None
+    e.record_audio = False
+    e._reject_counts = {}
+    e._permanent_keys = set()
     e._reject = {}
     e.comb_params = None
     e.comb_checked = True
@@ -60,7 +66,7 @@ def main():
         # follow-up window and both combined windows do not confirm it.
         e = fake_engine([audio(1000), audio(2000)])
         listened = []
-        e._listen_loop = lambda *args: listened.append(args) or "listened"
+        e._listen_loop = lambda *args, **kw: listened.append(args) or "listened"
         result = e._verify_and_listen(BAND_BY_ID["weather"], 162_400_000.0, 12.0, 12_500)
         assert result == "failed", f"one-window false hit was accepted: {result}"
         assert not listened, "unconfirmed audio entered listening"
@@ -70,7 +76,7 @@ def main():
         # loop without stopping the still-running rtl_fm process first.
         e = fake_engine([audio(1000), audio(1000)])
         listened = []
-        e._listen_loop = lambda *args: listened.append(args) or "listened"
+        e._listen_loop = lambda *args, **kw: listened.append(args) or "listened"
         result = e._verify_and_listen(BAND_BY_ID["weather"], 162_400_000.0, 12.0, 12_500)
         assert result == "listened", f"confirmed voice was rejected: {result}"
         assert len(listened) == 1, "listening loop not entered exactly once"
@@ -90,6 +96,41 @@ def main():
         e._dev = dev
         e._run_once()
         assert dev.closed == 1 and e._dev is None, "idle retained the RTL-SDR device"
+
+        # Retry silence sooner than stable noise, with increasing backoff.
+        e = fake_engine([])
+        freq = 146_520_000.0
+        key = e._freq_key(freq)
+        before = time.time()
+        e._reject_freq(freq, reason="silence")
+        first_silence = e._reject[key] - before
+        e._reject_freq(freq, reason="silence")
+        second_silence = e._reject[key] - before
+        assert 80 < first_silence < 100, first_silence
+        assert second_silence > first_silence * 1.8
+        other = e._freq_key(freq + 10_000)
+        e._reject_freq(freq + 10_000, reason="noise")
+        assert e._reject[other] - before > second_silence
+
+        # Permanent/manual lockouts survive clearing timed retries, but can be
+        # explicitly cleared through the history dialog.
+        class Locks:
+            def __init__(self):
+                self.cleared = False
+
+            def add(self, freq, label):
+                return {"freq": freq, "label": label}
+
+            def clear(self):
+                self.cleared = True
+
+        e.lockouts = Locks()
+        e.lockout_frequency(freq, "test permanent")
+        assert e._reject[key] == float("inf")
+        e.clear_rejects(False)
+        assert key in e._reject
+        e.clear_rejects(True)
+        assert key not in e._reject and e.lockouts.cleared
     finally:
         engine_module.classify_audio = original
 

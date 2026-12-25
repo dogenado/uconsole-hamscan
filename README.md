@@ -12,6 +12,14 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 
 ![HamScan idle screen](docs/screenshots/idle.png)
 
+**Favorites** — saved channels, restored presets, frequency/mode editing, and saving the active signal:
+
+![HamScan favorite-channel manager](docs/screenshots/favorites.png)
+
+**History and recordings** — checks, hit duration, WAV replay, favoriting and permanent lockouts:
+
+![HamScan history and recordings](docs/screenshots/history.png)
+
 **Scanning and checking a candidate** — spectrum display, live audio verification and persistent log:
 
 ![HamScan scanning and checking a candidate](docs/screenshots/scanning.png)
@@ -29,6 +37,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
     civil aviation guard (121.500 MHz AM), marine VHF channel 16
     (156.800 MHz FM), military aviation guard (243.000 MHz AM), and GMRS
     channel 20 (462.675 MHz FM). Check your local band plan as allocations vary.
+  - **Favs** — saved channels from `favorites.json`: seven NOAA channels,
+    aviation/marine/CB/GMRS service channels, and US FM calling channels are
+    preloaded. Open **Favorites** to add, rename, remove, or restore channels.
+    Frequency and mode are editable; **Save active signal** saves the current
+    hit. Enable the Favs band to scan memories (new selections apply next pass).
   `Common` / `All` / `None` shortcuts are provided; the selection is remembered
   next time.
 - Scans each 2 MHz chunk with librtlsdr, builds a spectrum, and picks out
@@ -52,6 +65,9 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   - `−1k` / `+1k` fine-tunes the received frequency (useful for SSB).
   - **Auto-resume when signal ends (~8 s)** is on by default; it resumes
     scanning once no voice has been detected for ~8 seconds.
+  - **+ Fav** saves the current frequency/mode as a named memory.
+  - **Lockout** permanently skips the current channel and resumes scanning;
+    use **History / clips → Clear ALL lockouts** if you want to clear it.
 - **Live audio while scanning (unmute)** checkbox (on by default): while
   scanning, each candidate that is checked plays its demodulated audio in
   real time. A first 1.2 s window is checked immediately; a voice-like hit is
@@ -70,8 +86,15 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   activity and stops the scan; for those you can press `S` to use SDR++ Brown's
   DSD mode.
 - `Esc` stops scanning/returns to idle. `Q` or **Quit** exits.
-- **Test Audio (beep)** plays a short tone through the same audio path used
-  when a signal is found, so you can confirm the uConsole speaker works.
+- **Test beep** plays a short tone through the same audio path used when a
+  signal is found, so you can confirm the uConsole speaker works.
+- **Record clips + history** (on by default) writes short mono 48 kHz WAV
+  candidates to `~/.config/hamscan/recordings/` and appends receiver audio for
+  up to 120 seconds per hit. A 64 MiB quota removes oldest WAVs first.
+  **History / clips** lists recent checks and hits with frequency, mode, SNR,
+  result and listening duration. Selected clips can be replayed, favorited,
+  or permanently locked out. History entries and hit timing are still kept
+  when WAV recording is switched off.
 - With **Live audio while scanning** on, you hear each candidate briefly while
   it is being checked (`CHECKING`, amber badge). With it off, HamScan is silent
   while scanning and only plays audio after the badge turns green **LISTENING**
@@ -92,12 +115,16 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 - **LISTENING** (green badge): it stopped on voice, the frequency/mode/SNR and
   **VOICE** appear, the audio-monitor bars move, and the log shows
   `Signal: ... voice detected` and `Audio output started.`
+- **Adaptive retries:** a silent or unconfirmed candidate is retried sooner
+  than stable noise, with exponential backoff up to 15 minutes; explicit
+  lockouts are separate and persistent. Stop → Start clears timed skips but
+  keeps permanent lockouts.
 - **Persistent log:** `~/.config/hamscan/hamscan.log` records every start,
   pass completion, checked candidate, signal hit, and audio start/failure.
   Run `tail -f ~/.config/hamscan/hamscan.log` to watch it live.
 - If you enabled many bands it takes longer per pass; 10m/6m/2m/70cm are the
   usual starting set. Indoor reception may only produce noise/carriers for a
-  while — use **Test Audio (beep)** to verify the speaker independently.
+  while — use **Test beep** to verify the speaker independently.
 
 ## Files
 
@@ -110,9 +137,11 @@ hamscan/
   dsp.py            voice/digital/tone/noise audio classifier
   bands.py          ham band plans and mode segments
   audio_sink.py     PipeWire/Pulse raw PCM playback helper
+  storage.py        favorites, lockouts, JSONL history, bounded WAV clips
   sdrpp_launch.py   launch SDR++ Brown pre-tuned full-screen
 tests/test_dsp.py   offline classifier, detector + comb detection checks
-tests/test_engine.py  offline verification + device-lifecycle regression checks
+tests/test_engine.py  offline verification, retry + device-lifecycle checks
+tests/test_storage.py  favorites, lockouts, history + WAV quota checks
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
 
@@ -123,11 +152,13 @@ The tests use synthetic radio/audio samples and do not need an RTL-SDR:
 ```bash
 python3 tests/test_dsp.py
 python3 tests/test_engine.py
+python3 tests/test_storage.py
 ```
 
 They cover voice/noise/tone classification, local-floor candidate detection,
 frequency-centroid accuracy, spur rejection, coverage of scan chunks,
-voice-window confirmation, and releasing the receiver when idle.
+voice-window confirmation, adaptive retries, channel persistence, bounded
+recordings, hit duration, and releasing the receiver when idle.
 
 ## Install (on the uConsole)
 
@@ -145,7 +176,11 @@ adds a login autostart fix (`uconsole-audio-fix`) because the bcm2835 headphone
 card sometimes comes up with only PipeWire's `auto_null` dummy sink.
 
 Settings are saved in `~/.config/hamscan/state.json`; learned spur comb data is
-in `~/.config/hamscan/spurs.json`.
+in `~/.config/hamscan/spurs.json`. Favorites and explicit permanent lockouts
+are in `favorites.json` and `lockouts.json`. Recent checks and listening hits
+are in `history.jsonl`, with optional bounded audio under `recordings/`.
+See [docs/vad-research.md](docs/vad-research.md) for the optional neural VAD
+licensing findings and intended integration path.
 
 ## Notes / limitations
 
