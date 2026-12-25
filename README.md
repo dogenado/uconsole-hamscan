@@ -54,8 +54,9 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
     scanning once no voice has been detected for ~8 seconds.
 - **Live audio while scanning (unmute)** checkbox (on by default): while
   scanning, each candidate that is checked plays its demodulated audio in
-  real time for ~1.2 s. If the voice test fails it moves on; if it passes it
-  keeps playing continuously in listening mode. This lets you hear what the
+  real time. A first 1.2 s window is checked immediately; a voice-like hit is
+  confirmed on a second 1.2 s window before HamScan enters listening mode.
+  Once confirmed it keeps playing continuously. This lets you hear what the
   scanner is checking even when the automatic voice test is not convinced.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
   indoor signals, raise it if you get too many candidates.
@@ -83,9 +84,11 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   says `Scanning <band> ... pass N`. The header shows `pass N` and how many
   internal spurs are being ignored.
 - **CHECKING** (amber badge): a candidate was found; it shows the frequency,
-  mode and SNR for the ~1.2 s audio verification. The log records each
-  rejected candidate as `no voice (...)` in the log file, and each completed
-  pass as `Pass N complete: ... chunks, ... candidate(s) checked`.
+  mode and SNR for the 1.2 s audio verification. Voice-like hits get a second
+  1.2 s confirmation window (speech pauses are allowed by also classifying
+  both windows together). The log records each rejected candidate as
+  `no voice (...)` in the log file, and each completed pass as
+  `Pass N complete: ... chunks, ... candidate(s) checked`.
 - **LISTENING** (green badge): it stopped on voice, the frequency/mode/SNR and
   **VOICE** appear, the audio-monitor bars move, and the log shows
   `Signal: ... voice detected` and `Audio output started.`
@@ -108,9 +111,23 @@ hamscan/
   bands.py          ham band plans and mode segments
   audio_sink.py     PipeWire/Pulse raw PCM playback helper
   sdrpp_launch.py   launch SDR++ Brown pre-tuned full-screen
-tests/test_dsp.py   offline classifier + comb detection checks
+tests/test_dsp.py   offline classifier, detector + comb detection checks
+tests/test_engine.py  offline verification + device-lifecycle regression checks
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
+
+## Development checks
+
+The tests use synthetic radio/audio samples and do not need an RTL-SDR:
+
+```bash
+python3 tests/test_dsp.py
+python3 tests/test_engine.py
+```
+
+They cover voice/noise/tone classification, local-floor candidate detection,
+frequency-centroid accuracy, spur rejection, coverage of scan chunks,
+voice-window confirmation, and releasing the receiver when idle.
 
 ## Install (on the uConsole)
 
@@ -148,10 +165,12 @@ in `~/.config/hamscan/spurs.json`.
   on when the checkbox is enabled.
 - Reception indoors with the whip antenna is limited; extend the antenna and
   try near a window. Start with the default threshold, or lower it to ~6 dB
-  for weak signals.
+  for weak signals. Monitor volume affects only the speaker; classification
+  and auto-resume always use the unscaled receiver audio.
 - Only one program can own the RTL-SDR at a time. If SDR++ Brown or another SDR
   program is already using it, close that program first; HamScan reports a
-  clear error if the dongle cannot be opened.
+  clear error if the dongle cannot be opened. **Stop Scan releases the
+  device**, so another SDR program can then open it without quitting HamScan.
 - Receive-only, as is the RTL-SDR hardware. Check your local regulations for
   what you may receive.
 

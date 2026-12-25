@@ -536,6 +536,9 @@ class ScannerEngine:
                 self._emit(state="idle", message="Ready. Press Start Scan.", level=0.0)
             return
         if not self.scanning.is_set():
+            # Do not hold the dongle while idle: SDR++ Brown or another SDR
+            # application should be able to open it after Stop Scan.
+            self._close_dev()
             if self.status.get("state") != "idle":
                 self._emit(state="idle", message="Ready. Press Start Scan.", level=0.0)
             time.sleep(0.05)
@@ -595,6 +598,9 @@ class ScannerEngine:
             if self._pending_sdrpp:
                 self._launch_pending_sdrpp()
             return
+        if not self.scanning.is_set() or not self.running:
+            self._close_dev()
+            return
 
         # process narrow candidates collected during the first pass
         if self.scanning.is_set():
@@ -627,6 +633,9 @@ class ScannerEngine:
                 if self._pending_sdrpp:
                     self._launch_pending_sdrpp()
                 return
+        if not self.scanning.is_set() or not self.running:
+            self._close_dev()
+            return
 
         self.pass_num += 1
         self._log(
@@ -670,8 +679,11 @@ class ScannerEngine:
 
     def _emit_scan_chunk(self, band, center, lo, hi, freqs, psd, noise_db, cands):
         floor = 10.0 ** (noise_db / 10.0)
-        step = max(1, len(psd) // 150)
-        p = psd[::step]
+        # Keep the strongest bin in each display column. Simple decimation
+        # throws away almost every FFT bin and can make a narrow real signal
+        # invisible even when it is marked as a candidate.
+        step = max(1, int(np.ceil(len(psd) / 150.0)))
+        p = np.maximum.reduceat(psd, np.arange(0, len(psd), step))
         vals = np.clip(10.0 * np.log10(np.maximum(p, 1e-30) / max(floor, 1e-30)), -5.0, 45.0)
         peaks = [(float(f), float(s)) for f, s, _w in cands]
         self._emit(
@@ -729,8 +741,37 @@ class ScannerEngine:
             x = s16_to_float(audio)
             label, metrics = classify_audio(x)
             last_label = label
-            if label == "voice" or (label == "digital" and self.stop_on_digital):
-                return self._listen_loop(proc, band, freq, snr, mode, tune_hz, label, metrics)
+            accepts_first = label == "voice" or (label == "digital" and self.stop_on_digital)
+            if accepts_first:
+                # A single burst/noise transient can look voice-like for one
+                # 1.2 s window. Confirm on another window, and also classify
+                # both windows together so a natural speech pause does not
+                # discard a real signal.
+                self._emit(message=f"Confirming {fmt_freq(freq)} MHz ({mode.upper()})...")
+                confirm_raw = self._read_audio(proc, VERIFY_SECONDS, play=self.live_audio)
+                if not self.running or not self.scanning.is_set():
+                    self._stop_proc(proc)
+                    return "stopped"
+                if len(confirm_raw) >= int(AUDIO_SR * 2 * VERIFY_SECONDS * 0.7):
+                    confirm_x = s16_to_float(confirm_raw)
+                    confirm_label, confirm_metrics = classify_audio(confirm_x)
+                    accepts_confirm = confirm_label == "voice" or (
+                        confirm_label == "digital" and self.stop_on_digital
+                    )
+                    combined_label, combined_metrics = classify_audio(
+                        np.concatenate([x, confirm_x])
+                    )
+                    accepts_combined = combined_label == "voice" or (
+                        combined_label == "digital" and self.stop_on_digital
+                    )
+                    if accepts_confirm or accepts_combined:
+                        use_metrics = confirm_metrics if accepts_confirm else combined_metrics
+                        return self._listen_loop(
+                            proc, band, freq, snr, mode, tune_hz, label, use_metrics
+                        )
+                    last_label = f"{label} not confirmed ({confirm_label}/{combined_label})"
+                else:
+                    last_label = f"{label} not confirmed (short audio)"
             self._stop_proc(proc)
         if self.live_audio:
             self.audio.stop()
@@ -831,9 +872,11 @@ class ScannerEngine:
                     raw_chunk = pending[:FRAME_BYTES]
                     pending = pending[FRAME_BYTES:]
                     x = s16_to_float(raw_chunk)
-                    if self.volume != 1.0:
-                        x = x * self.volume
-                    self.audio.write(float_to_s16_bytes(x))
+                    # Classification and auto-resume must use receiver level,
+                    # not the user's monitor volume. Muting the speaker must
+                    # not make a real voice signal look like silence.
+                    x_play = x * self.volume if self.volume != 1.0 else x
+                    self.audio.write(float_to_s16_bytes(x_play))
                     last_level = float(np.sqrt(np.mean(x * x))) if len(x) else 0.0
                     ring_blocks.append(x.astype(np.float32))
                     ring_samples += len(x)
