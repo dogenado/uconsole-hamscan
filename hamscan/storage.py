@@ -287,17 +287,35 @@ class HistoryStore:
             "snr": float(snr),
             "label": str(label),
             "wav": path,
+            "voice_backend": str((metrics or {}).get("voice_backend", "heuristic")),
+            "heuristic_label": str((metrics or {}).get("heuristic_label", label)),
+            "vad_probabilities": (metrics or {}).get("vad_probabilities", []),
             "metrics": {
                 k: float(v)
                 for k, v in (metrics or {}).items()
-                if k in ("rms_raw", "rms_voice", "dyn_db", "cv", "active_frac", "flatness")
+                if k in (
+                    "rms_raw",
+                    "rms_voice",
+                    "dyn_db",
+                    "cv",
+                    "active_frac",
+                    "flatness",
+                    "vad_speech",
+                    "vad_voiced_s",
+                    "vad_active_s",
+                    "vad_mean",
+                    "vad_max",
+                    "vad_ms",
+                )
             },
         }
         entry.update(extra)
         self._append(entry)
         return entry
 
-    def start_hit(self, band, freq, mode, snr, label, wav=None, candidate=None):
+    def start_hit(
+        self, band, freq, mode, snr, label, wav=None, candidate=None, voice_backend="heuristic"
+    ):
         entry = {
             "kind": "hit",
             "id": self._new_id("H"),
@@ -309,6 +327,7 @@ class HistoryStore:
             "label": str(label),
             "wav": wav,
             "candidate": candidate,
+            "voice_backend": str(voice_backend),
             "duration": 0.0,
             "ended": False,
         }

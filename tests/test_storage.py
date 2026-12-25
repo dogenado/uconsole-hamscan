@@ -55,9 +55,18 @@ def main():
         history = HistoryStore(root, max_audio_bytes=50_000)
         candidate = history.add_candidate(
             "2m", 146_520_000, "fm", 12.5, "voice (confirmed)", pcm(0.15),
-            metrics={"rms_raw": 0.12, "flatness": 0.25},
+            metrics={
+                "rms_raw": 0.12,
+                "flatness": 0.25,
+                "voice_backend": "silero-vad",
+                "vad_max": 0.96,
+                "vad_probabilities": [0.1, 0.96],
+            },
         )
         assert candidate["wav"] and Path(candidate["wav"]).is_file()
+        assert candidate["voice_backend"] == "silero-vad"
+        assert candidate["metrics"]["vad_max"] == 0.96
+        assert candidate["vad_probabilities"] == [0.1, 0.96]
         hit = history.start_hit(
             "2m", 146_520_000, "fm", 12.5, "voice", wav=candidate["wav"],
             candidate=candidate["id"],

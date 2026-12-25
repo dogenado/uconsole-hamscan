@@ -7,6 +7,9 @@ APP_DIR="/opt/hamscan"
 sudo mkdir -p "$APP_DIR"
 sudo rm -rf "$APP_DIR/hamscan"
 sudo cp -a "$SRC/hamscan" "$APP_DIR/hamscan"
+if [ -d "$SRC/licenses" ]; then
+    sudo cp -a "$SRC/licenses" "$APP_DIR/licenses"
+fi
 sudo find "$APP_DIR/hamscan" -name "__pycache__" -type d -prune -exec rm -rf {} +
 sudo find "$APP_DIR/hamscan" -name "*.pyc" -delete
 sudo chown -R root:root "$APP_DIR"
@@ -38,4 +41,10 @@ if command -v gtk-update-icon-cache >/dev/null 2>&1; then
 fi
 
 echo "HamScan installed."
+if /usr/bin/python3 -c 'import onnxruntime' >/dev/null 2>&1; then
+    echo "Voice detection: Silero VAD + ONNX Runtime is ready."
+else
+    echo "Voice detection: heuristic fallback."
+    echo "Enable neural VAD: python3 -m pip install --user --break-system-packages 'onnxruntime>=1.16.1,<2'"
+fi
 echo "Run it from the desktop/rofi as 'hamscan' or type: hamscan"

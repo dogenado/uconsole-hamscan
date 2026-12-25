@@ -20,6 +20,10 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
 
 ![HamScan history and recordings](docs/screenshots/history.png)
 
+**Detection and audio** — optional neural VAD, its speech threshold, and speaker test:
+
+![HamScan detection and audio settings](docs/screenshots/detection.png)
+
 **Scanning and checking a candidate** — spectrum display, live audio verification and persistent log:
 
 ![HamScan scanning and checking a candidate](docs/screenshots/scanning.png)
@@ -49,10 +53,13 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   internal narrow spur comb (≈837 kHz spacing) and remembers it in
   `~/.config/hamscan/spurs.json`.
 - A candidate is **verified** by demodulating 1.2 s of audio with `rtl_fm`
-  (FM, AM, USB or LSB as appropriate for the band plan) and checking for
-  speech-like behaviour: voice-band energy, syllable/pause dynamics, and
-  non-noise spectrum. Idle repeaters, static, constant tones and spurs are
-  rejected.
+  (FM, AM, USB or LSB as appropriate for the band plan). When available, the
+  bundled **Silero VAD v6.2.3 ONNX model** classifies 16 kHz receiver audio
+  (inference measured around 80–100 ms per 1.2 s candidate on the CM4). The
+  model is MIT-licensed, works with `onnxruntime` and NumPy, and does not need
+  PyTorch. The original voice-band energy/dynamics classifier remains an
+  automatic fallback. Idle repeaters, static, constant tones and spurs are
+  rejected, while voice-like hits get a second confirmation window.
 - On a voice hit it locks onto the frequency and plays the demodulated audio
   through the uConsole speaker/headphones.
 - In listening mode:
@@ -74,6 +81,12 @@ the signal over to SDR++ Brown, pre-tuned, with one key press.
   confirmed on a second 1.2 s window before HamScan enters listening mode.
   Once confirmed it keeps playing continuously. This lets you hear what the
   scanner is checking even when the automatic voice test is not convinced.
+- **Detection / audio** opens the voice detector settings: enable or disable
+  neural VAD, adjust its independent threshold (0.2–0.8, default 0.5), see the
+  active backend and model/runtime errors, or play **Test beep**. Higher VAD
+  thresholds reject more noise false positives; lower ones favor weak/brief
+  speech. This is independent of the RF signal threshold and monitor volume.
+  Candidate/hit history stores the backend and VAD probabilities for tuning.
 - **Signal threshold** slider (5–20 dB over noise floor): lower it for weak
   indoor signals, raise it if you get too many candidates.
 - **Frequency correction** (`+` / `−` ppm, saved in `state.json`): RTL-SDR
@@ -134,7 +147,9 @@ hamscan/
   gui.py            Tkinter UI
   engine.py         scanner state machine, rtl_fm verification, listening, spur comb
   rtlsdr.py         ctypes librtlsdr wrapper + spectrum/channel detection
-  dsp.py            voice/digital/tone/noise audio classifier
+  dsp.py            fallback voice/digital/tone/noise audio classifier
+  vad.py            optional Silero inference, resampling, VAD confidence
+  models/           pinned Silero VAD v6.2.3 ONNX model + checksum
   bands.py          ham band plans and mode segments
   audio_sink.py     PipeWire/Pulse raw PCM playback helper
   storage.py        favorites, lockouts, JSONL history, bounded WAV clips
@@ -142,6 +157,7 @@ hamscan/
 tests/test_dsp.py   offline classifier, detector + comb detection checks
 tests/test_engine.py  offline verification, retry + device-lifecycle checks
 tests/test_storage.py  favorites, lockouts, history + WAV quota checks
+tests/test_vad.py   resampling, VAD hysteresis + optional ONNX inference
 install.sh          installs to /opt/hamscan + /usr/local/bin/hamscan
 ```
 
@@ -153,17 +169,29 @@ The tests use synthetic radio/audio samples and do not need an RTL-SDR:
 python3 tests/test_dsp.py
 python3 tests/test_engine.py
 python3 tests/test_storage.py
+python3 tests/test_vad.py
 ```
 
 They cover voice/noise/tone classification, local-floor candidate detection,
 frequency-centroid accuracy, spur rejection, coverage of scan chunks,
 voice-window confirmation, adaptive retries, channel persistence, bounded
-recordings, hit duration, and releasing the receiver when idle.
+recordings, VAD resampling/hysteresis, hit duration, and releasing the
+receiver when idle. `test_vad.py` also runs real inference if ONNX Runtime is
+installed.
 
 ## Install (on the uConsole)
 
-Requirements already present on this uConsole: `rtl-sdr` (librtlsdr +
-`rtl_fm`), `sdrpp-brown`, Python 3 with NumPy and Tkinter, PipeWire/PulseAudio.
+Core requirements: `rtl-sdr` (librtlsdr + `rtl_fm`), `sdrpp-brown`, Python 3
+with NumPy and Tkinter, PipeWire/PulseAudio. For neural voice detection, also
+install the optional ARM64 ONNX Runtime (already installed on the development
+uConsole):
+
+```bash
+python3 -m pip install --user --break-system-packages 'onnxruntime>=1.16.1,<2'
+```
+
+If it is unavailable, HamScan starts normally with the heuristic classifier
+and the Detection dialog explains how to enable VAD.
 
 From this project directory:
 
@@ -212,9 +240,13 @@ licensing findings and intended integration path.
 ## License
 
 HamScan's own source code is released into the public domain under the
-[Unlicense](UNLICENSE). No third-party source code is bundled in this repository.
+[Unlicense](UNLICENSE). The independently developed inference code is also
+covered by the Unlicense. The bundled **Silero VAD v6.2.3 model** is separately
+MIT-licensed; its complete notice and the ONNX Runtime notice are in
+[licenses/](licenses/). The pinned model SHA-256 is in
+`hamscan/models/model.json`.
 
 It uses separately installed programs/libraries at runtime — SDR++ Brown
-(GPLv3), rtl-sdr / librtlsdr, NumPy and Tkinter — which remain under their own
-licenses; HamScan invokes SDR++ Brown and the rtl-sdr tools as separate
-processes rather than linking them into the app.
+(GPLv3), rtl-sdr / librtlsdr, ONNX Runtime (MIT), NumPy and Tkinter — which
+remain under their own licenses; HamScan invokes SDR++ Brown and the rtl-sdr
+tools as separate processes rather than bundling their source code.

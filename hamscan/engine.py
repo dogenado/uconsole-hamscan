@@ -1,5 +1,6 @@
 """Scanner state machine for HamScan (runs in a background thread)."""
 
+import concurrent.futures
 import json
 import os
 import queue
@@ -18,6 +19,7 @@ from dsp import classify_audio, float_to_s16_bytes, s16_to_float
 from rtlsdr import RtlSdr, RtlSdrError, capture_spectrum, chunk_centers, find_candidates
 from sdrpp_launch import launch_sdrpp, sdrpp_running
 from storage import ClipWriter, FavoritesStore, HistoryStore, LockoutStore
+from vad import VoiceVerifier
 
 AUDIO_SR = 48000
 FRAME_BYTES = 1920  # 20 ms of mono s16le
@@ -138,6 +140,12 @@ class ScannerEngine:
         self._current_proc = None
         self._dev = None
         self.audio = AudioSink(self._log)
+        # One background classifier keeps VAD inference off the real-time
+        # listening/playback thread without allowing work to pile up.
+        self._executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="hamscan-vad"
+        )
+        self.voice = VoiceVerifier()
         self.history = HistoryStore()
         self.favorites = FavoritesStore()
         self.lockouts = LockoutStore()
@@ -315,6 +323,20 @@ class ScannerEngine:
             self.live_audio = bool(enabled)
         self._log(f"Live audio while scanning: {'ON' if enabled else 'OFF'}")
 
+    def vad_info(self):
+        return self.voice.info()
+
+    def set_vad_enabled(self, enabled):
+        self.voice.set_enabled(enabled)
+        info = self.voice.info()
+        if info["backend"] == "silero-vad":
+            self._log(f"Voice detector: Silero VAD, threshold {info['threshold']:.2f}")
+        else:
+            self._log("Voice detector: heuristic (Silero VAD disabled or unavailable)")
+
+    def set_vad_threshold(self, threshold):
+        self.voice.set_threshold(threshold)
+
     def set_record_audio(self, enabled):
         with self._lock:
             self.record_audio = bool(enabled)
@@ -390,6 +412,7 @@ class ScannerEngine:
             pass
         self.audio.stop()
         self._close_dev()
+        self._executor.shutdown(wait=False, cancel_futures=True)
 
     # ---------------- low level helpers ----------------
 
@@ -571,6 +594,11 @@ class ScannerEngine:
         if self.volume != 1.0:
             x = x * self.volume
         self.audio.write(float_to_s16_bytes(x))
+
+    def _classify(self, audio, sr=AUDIO_SR):
+        if getattr(self, "voice", None) is not None:
+            return self.voice.classify(audio, sr)
+        return classify_audio(audio, sr)
 
     def _read_audio(self, proc, seconds, timeout=None, play=False):
         target = int(AUDIO_SR * 2 * seconds)
@@ -847,7 +875,7 @@ class ScannerEngine:
                 self._stop_proc(proc)
                 continue
             x = s16_to_float(audio)
-            label, metrics = classify_audio(x)
+            label, metrics = self._classify(x)
             last_label = label
             history_pcm = audio
             history_metrics = metrics
@@ -864,11 +892,11 @@ class ScannerEngine:
                     return "stopped"
                 if len(confirm_raw) >= int(AUDIO_SR * 2 * VERIFY_SECONDS * 0.7):
                     confirm_x = s16_to_float(confirm_raw)
-                    confirm_label, confirm_metrics = classify_audio(confirm_x)
+                    confirm_label, confirm_metrics = self._classify(confirm_x)
                     accepts_confirm = confirm_label == "voice" or (
                         confirm_label == "digital" and self.stop_on_digital
                     )
-                    combined_label, combined_metrics = classify_audio(
+                    combined_label, combined_metrics = self._classify(
                         np.concatenate([x, confirm_x])
                     )
                     accepts_combined = combined_label == "voice" or (
@@ -951,6 +979,7 @@ class ScannerEngine:
                 label,
                 wav=wav_path,
                 candidate=history_event.get("id"),
+                voice_backend=history_event.get("voice_backend", self.voice.backend()),
             )
             if self.record_audio:
                 clip_writer = ClipWriter(wav_path)
@@ -985,6 +1014,7 @@ class ScannerEngine:
         last_level = 0.0
         voice_age = 0.0
         pending = b""
+        classify_future = None
         result = "resume"
         fd = proc.stdout.fileno()
         while self.running and self.scanning.is_set():
@@ -1045,21 +1075,29 @@ class ScannerEngine:
                     ring_samples += len(x)
                     while ring_blocks and ring_samples - len(ring_blocks[0]) >= max_samples:
                         ring_samples -= len(ring_blocks.pop(0))
+            # Collect completed inference without ever blocking audio reads.
+            if classify_future is not None and classify_future.done():
+                now = time.time()
+                try:
+                    cur_label, cur_metrics = classify_future.result()
+                    if cur_label == "voice" or (cur_label == "digital" and self.stop_on_digital):
+                        last_voice = now
+                except Exception as exc:
+                    self._log(f"Background voice classification failed: {exc}")
+                classify_future = None
             now = time.time()
             if now - last_class >= 0.45:
                 last_class = now
-                if ring_samples >= int(0.7 * AUDIO_SR):
+                if classify_future is None and ring_samples >= int(0.7 * AUDIO_SR):
                     buf = np.concatenate(ring_blocks) if ring_blocks else np.zeros(0, dtype=np.float32)
                     if len(buf) > max_samples:
                         buf = buf[-max_samples:]
-                    cur_label, cur_metrics = classify_audio(buf)
-                    if cur_label == "voice" or (cur_label == "digital" and self.stop_on_digital):
-                        last_voice = now
-                    voice_age = now - last_voice
-                    if self.auto_resume and voice_age > self.auto_resume_secs:
-                        self._log(f"No voice for {self.auto_resume_secs:.0f}s - resuming scan.")
-                        result = "auto"
-                        break
+                    classify_future = self._executor.submit(self._classify, buf)
+                voice_age = now - last_voice
+                if self.auto_resume and voice_age > self.auto_resume_secs:
+                    self._log(f"No voice for {self.auto_resume_secs:.0f}s - resuming scan.")
+                    result = "auto"
+                    break
             if now - last_emit >= 0.15:
                 last_emit = now
                 self._emit(
@@ -1069,6 +1107,13 @@ class ScannerEngine:
                     voice_age=round(voice_age, 1),
                     message=f"LISTENING: {fmt_freq(tune_hz)} MHz [{mode.upper()}]",
                 )
+        if classify_future is not None:
+            # Silero's session is reused by the single background worker. Drain
+            # its last job before another verification can use that model.
+            try:
+                classify_future.result(timeout=1.0)
+            except Exception:
+                pass
         self._stop_proc(proc)
         self.audio.stop()
         clip_writer.close()

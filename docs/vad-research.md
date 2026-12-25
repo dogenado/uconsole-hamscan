@@ -1,9 +1,18 @@
 # Optional VAD: licensing and integration notes
 
-HamScan does not yet vendor a neural voice-activity model. The next detection
-phase will use an independently installed ONNX Runtime with a pinned model and
-this repository will include the corresponding third-party license notices.
-The current heuristic remains available as a fallback.
+HamScan bundles pinned **Silero VAD v6.2.3** (`hamscan/models/silero_vad.onnx`)
+and infers it directly with `onnxruntime` and NumPy. MIT notices for the model
+and runtime are in `licenses/`; the original heuristic remains available as a
+fallback and can also be selected manually in Detection / audio.
+
+Implementation status: active on the uConsole (ARM64, ONNX Runtime 1.32).
+The exact model SHA-256 is checked in `hamscan/models/model.json` and the test
+suite. Anti-aliased 48→16 kHz resampling, independent per-clip recurrent state,
+0.2-second activity runs and 128 ms gap bridging are implemented. Candidate
+history keeps the backend, heuristic label, confidence and per-frame VAD
+probabilities for offline tuning. ONNX inference measured about 80–100 ms per
+1.2-second candidate on the CM4. User-adjustable VAD threshold defaults to
+0.50 and is independent of RF sensitivity and monitor volume.
 
 ## Verified upstream licenses
 

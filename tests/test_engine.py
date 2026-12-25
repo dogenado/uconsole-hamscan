@@ -34,6 +34,7 @@ def fake_engine(readings):
     e._sdrpp_proc = None
     e._lock = threading.RLock()
     e.history = None
+    e.voice = None
     e.record_audio = False
     e._reject_counts = {}
     e._permanent_keys = set()

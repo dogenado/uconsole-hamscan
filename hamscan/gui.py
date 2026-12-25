@@ -122,6 +122,8 @@ class HamScanGUI:
         self.engine.set_stop_on_digital(self.digital_value)
         self.engine.set_live_audio(self.live_audio_value)
         self.engine.set_record_audio(self.record_audio_value)
+        self.engine.set_vad_enabled(self.vad_enabled_value)
+        self.engine.set_vad_threshold(self.vad_threshold_value)
         self.engine.set_ppm(self.ppm_value)
         self.engine.set_volume(self.volume_percent / 100.0)
 
@@ -149,6 +151,8 @@ class HamScanGUI:
         self.digital_value = False
         self.live_audio_value = True
         self.record_audio_value = True
+        self.vad_enabled_value = True
+        self.vad_threshold_value = 0.5
         self.ppm_value = 0
         self.volume_percent = 80
         try:
@@ -163,12 +167,15 @@ class HamScanGUI:
                 self.digital_value = bool(data.get("stop_on_digital", self.digital_value))
                 self.live_audio_value = bool(data.get("live_audio", self.live_audio_value))
                 self.record_audio_value = bool(data.get("record_audio", self.record_audio_value))
+                self.vad_enabled_value = bool(data.get("vad_enabled", self.vad_enabled_value))
+                self.vad_threshold_value = float(data.get("vad_threshold", self.vad_threshold_value))
                 self.ppm_value = int(data.get("ppm", self.ppm_value))
                 self.volume_percent = int(data.get("volume", self.volume_percent))
         except Exception:
             pass
         self.threshold_value = max(5.0, min(20.0, self.threshold_value))
         self.ppm_value = max(-100, min(100, self.ppm_value))
+        self.vad_threshold_value = max(0.2, min(0.8, self.vad_threshold_value))
         self.volume_percent = max(0, min(100, self.volume_percent))
 
     def _save_state(self):
@@ -181,6 +188,8 @@ class HamScanGUI:
                 "stop_on_digital": self.digital_value,
                 "live_audio": self.live_audio_value,
                 "record_audio": self.record_audio_value,
+                "vad_enabled": self.vad_enabled_value,
+                "vad_threshold": self.vad_threshold_value,
                 "ppm": self.ppm_value,
                 "volume": self.volume_percent,
             }
@@ -419,7 +428,7 @@ class HamScanGUI:
         for text, cmd in (
             ("Favorites", self._on_favorites),
             ("History / clips", self._on_history),
-            ("Test beep", self._on_test_audio),
+            ("Detection / audio", self._on_detection),
         ):
             tk.Button(
                 utility,
@@ -961,7 +970,8 @@ class HamScanGUI:
                 text=(
                     f"{time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(item.get('ts', time.time())))}"
                     f" · {item.get('band', '')} · {item.get('mode', '').upper()}"
-                    f" · SNR {float(item.get('snr', 0.0)):.1f} dB{extra}\n{wav}"
+                    f" · SNR {float(item.get('snr', 0.0)):.1f} dB{extra}"
+                    f" · {item.get('voice_backend', 'heuristic')}\n{wav}"
                 )
             )
 
@@ -1007,6 +1017,126 @@ class HamScanGUI:
         listbox.bind("<<ListboxSelect>>", show_detail)
         listbox.bind("<Double-Button-1>", lambda _e: self._play_history_clip(selected()))
         win.protocol("WM_DELETE_WINDOW", close)
+        refresh()
+
+    def _on_detection(self):
+        win, body = self._new_dialog(
+            "DETECTION & AUDIO", "Voice detector, speech threshold and speaker test"
+        )
+        panel = tk.Frame(body, bg=PANEL, padx=22, pady=20)
+        panel.pack(fill="x", padx=2, pady=4)
+        backend_label = tk.Label(panel, text="", bg=PANEL, fg=GREEN, font=self._font(15, "bold"))
+        backend_label.pack(anchor="w")
+        tk.Label(
+            panel,
+            text=(
+                "Silero VAD classifies 16 kHz receiver audio directly with ONNX Runtime.\n"
+                "It runs on verification/listening audio, not on the RF spectrum. "
+                "A tone is rejected before inference.\n"
+                "The existing classifier remains an automatic fallback."
+            ),
+            bg=PANEL,
+            fg=MUTED,
+            justify="left",
+            font=self._font(11),
+        ).pack(anchor="w", pady=(12, 18))
+        vad_var = tk.BooleanVar(value=self.vad_enabled_value)
+        check = tk.Checkbutton(
+            panel,
+            text="Use Silero neural VAD for analog speech",
+            variable=vad_var,
+            bg=PANEL,
+            fg=TEXT,
+            selectcolor=PANEL3,
+            activebackground=PANEL,
+            activeforeground=TEXT,
+            highlightthickness=0,
+            bd=0,
+            font=self._font(11, "bold"),
+            anchor="w",
+        )
+        check.pack(fill="x", anchor="w", pady=(0, 8))
+
+        threshold_text = tk.StringVar(value=f"VAD threshold: {self.vad_threshold_value:.2f}")
+        tk.Label(panel, textvariable=threshold_text, bg=PANEL, fg=TEXT, font=self._font(11, "bold")).pack(
+            anchor="w", pady=(14, 0)
+        )
+        tk.Label(
+            panel,
+            text="Higher = fewer noise false positives · lower = try to catch weak/brief speech",
+            bg=PANEL,
+            fg=MUTED,
+            font=self._font(9),
+        ).pack(anchor="w", pady=(0, 8))
+
+        def threshold_changed(value):
+            self.vad_threshold_value = float(value)
+            threshold_text.set(f"VAD threshold: {self.vad_threshold_value:.2f}")
+            self.engine.set_vad_threshold(self.vad_threshold_value)
+            self._save_state()
+
+        slider = HScaleCanvas(
+            panel,
+            width=560,
+            height=30,
+            minv=0.2,
+            maxv=0.8,
+            step=0.05,
+            value=self.vad_threshold_value,
+            command=threshold_changed,
+            bg=PANEL,
+            accent=ACCENT,
+        )
+        slider.pack(anchor="w", pady=(0, 10))
+        detail = tk.Label(
+            panel,
+            text="",
+            bg=PANEL,
+            fg=MUTED,
+            font=self._font(9),
+            justify="left",
+            anchor="w",
+            wraplength=1150,
+        )
+        detail.pack(fill="x", anchor="w", pady=(10, 0))
+
+        def refresh():
+            info = self.engine.vad_info()
+            active = info["backend"] == "silero-vad"
+            backend_label.configure(
+                text="ACTIVE: Silero VAD" if active else "ACTIVE: heuristic classifier",
+                fg=GREEN if active else AMBER,
+            )
+            self.vad_threshold_value = float(info["threshold"])
+            self.vad_enabled_value = bool(info["enabled"])
+            vad_var.set(self.vad_enabled_value)
+            if info["available"]:
+                detail.configure(text=f"Model: {info['model']}", fg=MUTED)
+                check.configure(state="normal")
+            else:
+                error = info.get("error") or "Model unavailable"
+                detail.configure(
+                    text=(
+                        f"Silero unavailable: {error}\n"
+                        "Install with: python3 -m pip install --user --break-system-packages "
+                        "'onnxruntime>=1.16.1,<2'\n"
+                        "HamScan continues to work with the heuristic classifier."
+                    ),
+                    fg=AMBER,
+                )
+                check.configure(state="disabled")
+
+        def toggle():
+            self.vad_enabled_value = bool(vad_var.get())
+            self.engine.set_vad_enabled(self.vad_enabled_value)
+            self._save_state()
+            refresh()
+
+        check.configure(command=toggle)
+        buttons = tk.Frame(body, bg=BG)
+        buttons.pack(fill="x", pady=(12, 2))
+        self._dialog_button(buttons, "Test beep", self._on_test_audio).pack(side="left", padx=(0, 8))
+        self._dialog_button(buttons, "Close", lambda: self._close_dialog(win)).pack(side="left")
         refresh()
 
     def _play_history_clip(self, item):
